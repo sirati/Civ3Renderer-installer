@@ -19,3 +19,7 @@ Minimal host bootstrap scripts for [Civ3Renderer](https://github.com/sirati/Civ3
   ```
 
 Both scripts explain what they will do upfront, include an explicit comment at the `/host-rpc` bridge linking to the [Rust TUI source](https://github.com/sirati/Civ3Renderer-installer-tui/blob/main/src/main.rs), and link to the [manual Nix setup guide](https://github.com/sirati/Civ3Renderer/blob/master/docs/nix-setup.md) if you prefer running the steps yourself.
+
+## Updating an existing installation
+
+Run the same command again. If you kept the build container, the installer opens the existing Rust TUI immediately, compares your installed Civ3Renderer commit against upstream, updates the TUI if a newer release exists, and offers **Update**, **Reinstall**, or **Reconfigure**. Pass `-- --update` to update non-interactively with your saved settings.
