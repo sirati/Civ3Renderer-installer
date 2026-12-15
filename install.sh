@@ -511,9 +511,9 @@ cat <<EOF
 
 What this script will do:
   1. Ensure Podman (preferred) or Docker is running (or use native Nix).
-  2. Start a 'nixos/nix' build container (shut down automatically on exit) with
-     SSH agent forwarding and a host command bridge (/host-rpc) so the Rust TUI
-     can detect your game folder and install artifacts onto this host dynamically.
+  2. Start a 'nixos/nix' build container (stopped on exit) with SSH agent
+     forwarding and a host bridge (/host-rpc) so the Rust TUI can locate
+     your game folder and install artifacts onto this host dynamically.
   3. Launch the shared Rust installer TUI (compiling it on first run).
 
 Prefer manual commands?  ${MANUAL_GUIDE_URL}
@@ -728,13 +728,12 @@ fi
 ) &
 RPC_PID=$!
 
+# Keep only v1 stable CLI flags here so an older cached TUI binary on disk can
+# always start up and self-update; pass newer metadata via CIV3R_* env vars.
 tui_args=(
   --host-os "$HOST_OS"
   --backend "$CTR"
   --container-name "$CONTAINER_NAME"
-  --work-volume "$WORK_VOLUME"
-  --nix-volume "$NIX_VOLUME"
-  --podman-was-running "$PODMAN_WAS_RUNNING"
   --has-admin "$HAS_ADMIN"
   --branch "$CIV3R_BRANCH"
   --tui-branch "$TUI_BRANCH"
@@ -744,13 +743,24 @@ tui_args=(
   --tui-bin /work/bin/civ3r-installer-tui
   --host-rpc-dir /host-rpc
   --log-file /host-logs/civ3r-installer.log
-  --host-log-file "$HOST_LOG_FILE"
   --no-sandbox
 )
 [ "$YES" = 1 ] && tui_args+=(--yes)
 [ "$NO_TUI" = 1 ] && tui_args+=(--no-tui)
 saved_prog=$("$CTR" exec "$CONTAINER_NAME" sh -c 'cat /work/.prefetched-build-prog 2>/dev/null || true' || true)
 [ -n "$saved_prog" ] && tui_args+=(--saved-build-prog "$saved_prog")
+
+tui_env_args=(
+  -e HOME=/work/home
+  -e CARGO_HOME=/work/cargo
+  -e RUSTUP_HOME=/work/rustup
+  -e CARGO_BUILD_JOBS="$JOBS"
+  -e CIV3R_WORK_VOLUME="$WORK_VOLUME"
+  -e CIV3R_NIX_VOLUME="$NIX_VOLUME"
+  -e CIV3R_PODMAN_WAS_RUNNING="$PODMAN_WAS_RUNNING"
+  -e CIV3R_HOST_LOG_FILE="$HOST_LOG_FILE"
+  -e CIV3R_HOST_BOOTSTRAP_LOG="$HOST_BOOTSTRAP_TUI_LOG"
+)
 
 tty_flags=(-i)
 [ "$HAS_TTY" = 1 ] && [ -t 1 ] && tty_flags=(-it)
@@ -763,21 +773,34 @@ run_in_container() {
   fi
 }
 
-# Fast-path: run existing Rust TUI immediately if already compiled in /work/bin!
-if "$CTR" exec "$CONTAINER_NAME" test -x /work/bin/civ3r-installer-tui 2>/dev/null; then
-  run_in_container \
-    -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup -e CARGO_BUILD_JOBS="$JOBS" \
-    ${SSH_ENV_ARGS[@]+"${SSH_ENV_ARGS[@]}"} "$CONTAINER_NAME" \
-    /work/bin/civ3r-installer-tui "${tui_args[@]}" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
-else
+run_bootstrap_tui() {
   run_subtask "Fetching container TUI bootstrapper" curl -fsSL -# "$TUI_RAW_URL" -o "$RPC_DIR/bootstrap-in-container.sh"
   "$CTR" cp "$RPC_DIR/bootstrap-in-container.sh" "${CONTAINER_NAME}:/work/bootstrap-in-container.sh" >/dev/null 2>&1
   "$CTR" exec "$CONTAINER_NAME" chmod 0755 /work/bootstrap-in-container.sh >/dev/null 2>&1
   run_in_container \
-    -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup \
+    "${tui_env_args[@]}" \
     -e CIV3R_JOBS="$JOBS" -e CIV3R_NO_TUI="$NO_TUI" \
     -e CIV3R_TUI_FLAKE="$TUI_FLAKE" -e CIV3R_TUI_BRANCH="$TUI_BRANCH" \
-    -e CIV3R_HOST_BOOTSTRAP_LOG="$HOST_BOOTSTRAP_TUI_LOG" \
     ${SSH_ENV_ARGS[@]+"${SSH_ENV_ARGS[@]}"} "$CONTAINER_NAME" \
     bash /work/bootstrap-in-container.sh "${tui_args[@]}" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
+}
+
+# Fast-path: run existing Rust TUI immediately if already compiled in /work/bin.
+# If an older binary rejects flags (exit 2), rebuild via bootstrap-in-container.sh.
+if "$CTR" exec "$CONTAINER_NAME" test -x /work/bin/civ3r-installer-tui 2>/dev/null; then
+  set +e
+  run_in_container \
+    "${tui_env_args[@]}" \
+    ${SSH_ENV_ARGS[@]+"${SSH_ENV_ARGS[@]}"} "$CONTAINER_NAME" \
+    /work/bin/civ3r-installer-tui "${tui_args[@]}" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
+  tui_rc=$?
+  set -e
+  if [ "$tui_rc" -eq 2 ]; then
+    printf '  [..] Cached installer TUI is outdated; rebuilding...\n'
+    run_bootstrap_tui
+  elif [ "$tui_rc" -ne 0 ]; then
+    exit "$tui_rc"
+  fi
+else
+  run_bootstrap_tui
 fi

@@ -455,15 +455,14 @@ try {
         }
     } -ArgumentList $RpcDir
 
+    # Keep only v1 stable CLI flags here so an older cached TUI binary can always
+    # start and self-update; pass newer metadata via CIV3R_* env vars.
     $tuiArgs = @(
         "--host-os", "windows", "--backend", $Ctr, "--container-name", $ContainerName,
-        "--work-volume", $WorkVolume, "--nix-volume", $NixVolume,
-        "--podman-was-running", [string]$script:PodmanWasRunning,
         "--has-admin", [string]$HasAdmin, "--branch", $Branch, "--tui-branch", $TuiBranch,
         "--jobs", [string]$EffectiveJobs, "--repo-dir", "/work/Civ3Renderer",
         "--state-dir", "/work/state", "--tui-bin", "/work/bin/civ3r-installer-tui",
-        "--host-rpc-dir", "/host-rpc", "--log-file", "/host-logs/civ3r-installer.log",
-        "--host-log-file", $HostLogFile, "--no-sandbox"
+        "--host-rpc-dir", "/host-rpc", "--log-file", "/host-logs/civ3r-installer.log", "--no-sandbox"
     )
     if ($Yes) { $tuiArgs += "--yes" }
     if ($NoTui) { $tuiArgs += "--no-tui" }
@@ -471,32 +470,48 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($savedProg)) { $tuiArgs += @("--saved-build-prog", $savedProg) }
     $tuiArgs += $ExtraTuiArgs
 
+    $tuiEnvArgs = @(
+        "-e", "HOME=/work/home",
+        "-e", "CARGO_HOME=/work/cargo",
+        "-e", "RUSTUP_HOME=/work/rustup",
+        "-e", "CARGO_BUILD_JOBS=$EffectiveJobs",
+        "-e", "CIV3R_WORK_VOLUME=$WorkVolume",
+        "-e", "CIV3R_NIX_VOLUME=$NixVolume",
+        "-e", "CIV3R_PODMAN_WAS_RUNNING=$($script:PodmanWasRunning)",
+        "-e", "CIV3R_HOST_LOG_FILE=$HostLogFile",
+        "-e", "CIV3R_HOST_BOOTSTRAP_LOG=$HostBootstrapLog"
+    )
+
     $ttyArgs = if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { @("-i") } else { @("-it") }
 
-    & $Ctr exec $ContainerName test -x /work/bin/civ3r-installer-tui 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $execArgs = @("exec") + $ttyArgs + @(
-            "-e", "HOME=/work/home", "-e", "CARGO_HOME=/work/cargo", "-e", "RUSTUP_HOME=/work/rustup",
-            "-e", "CARGO_BUILD_JOBS=$EffectiveJobs", $ContainerName, "/work/bin/civ3r-installer-tui"
-        ) + $tuiArgs
-        & $Ctr @execArgs
-        if ($LASTEXITCODE -ne 0) { throw "civ3r-installer-tui exited with $LASTEXITCODE." }
-    } else {
+    $runBootstrap = {
         $bootFile = Join-Path $RpcDir "bootstrap-in-container.sh"
         $null = Invoke-Subtask -Label "Fetching container TUI bootstrapper" -FilePath "curl.exe" `
             -ArgumentList @("-fsSL", "-#", $TuiRawUrl, "-o", $bootFile)
         & $Ctr cp $bootFile "${ContainerName}:/work/bootstrap-in-container.sh" 2>$null | Out-Null
         & $Ctr exec $ContainerName chmod 0755 /work/bootstrap-in-container.sh 2>$null | Out-Null
         $noTuiVal = if ($NoTui) { "1" } else { "0" }
-        $execArgs = @("exec") + $ttyArgs + @(
-            "-e", "HOME=/work/home", "-e", "CARGO_HOME=/work/cargo", "-e", "RUSTUP_HOME=/work/rustup",
+        $execArgs = @("exec") + $ttyArgs + $tuiEnvArgs + @(
             "-e", "CIV3R_JOBS=$EffectiveJobs", "-e", "CIV3R_NO_TUI=$noTuiVal",
             "-e", "CIV3R_TUI_FLAKE=$TuiFlake", "-e", "CIV3R_TUI_BRANCH=$TuiBranch",
-            "-e", "CIV3R_HOST_BOOTSTRAP_LOG=$HostBootstrapLog",
             $ContainerName, "bash", "/work/bootstrap-in-container.sh"
         ) + $tuiArgs
         & $Ctr @execArgs
         if ($LASTEXITCODE -ne 0) { throw "bootstrap-in-container.sh exited with $LASTEXITCODE." }
+    }
+
+    & $Ctr exec $ContainerName test -x /work/bin/civ3r-installer-tui 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $execArgs = @("exec") + $ttyArgs + $tuiEnvArgs + @($ContainerName, "/work/bin/civ3r-installer-tui") + $tuiArgs
+        & $Ctr @execArgs
+        if ($LASTEXITCODE -eq 2) {
+            Write-Host "  [..] Cached installer TUI is outdated; rebuilding..." -ForegroundColor Cyan
+            & $runBootstrap
+        } elseif ($LASTEXITCODE -ne 0) {
+            throw "civ3r-installer-tui exited with $LASTEXITCODE."
+        }
+    } else {
+        & $runBootstrap
     }
 } finally {
     if ($null -ne $RpcJob) { Stop-Job $RpcJob -ErrorAction SilentlyContinue; Remove-Job $RpcJob -Force -ErrorAction SilentlyContinue }
