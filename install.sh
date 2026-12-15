@@ -21,7 +21,18 @@ NIX_VOLUME="${CIV3R_NIX_VOLUME:-civ3r-nix-store}"
 IMAGE="${CIV3R_NIX_IMAGE:-docker.io/nixos/nix:latest}"
 
 HOST_OS="linux"
-[ "$(uname -s)" = "Darwin" ] && HOST_OS="macos"
+if [ "$(uname -s)" = "Darwin" ]; then
+  HOST_OS="macos"
+  for _p in "$HOME/.local/podman/bin" /opt/podman/bin /opt/homebrew/bin /usr/local/bin; do
+    [ -d "$_p" ] && case ":$PATH:" in *":$_p:"*) ;; *) PATH="$_p:$PATH" ;; esac
+  done
+  export PATH
+fi
+
+HAS_TTY=0
+if [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; then
+  HAS_TTY=1
+fi
 
 JOBS=""
 FORCE_ENGINE=""
@@ -72,27 +83,57 @@ detect_cpus() {
   else echo 4; fi
 }
 
+read_line() {
+  local _var="$1" _val=""
+  if [ -t 0 ]; then
+    read -r _val || _val=""
+  elif [ "$HAS_TTY" = 1 ]; then
+    read -r _val </dev/tty || _val=""
+  fi
+  printf -v "$_var" '%s' "$_val"
+}
+
 ask_yn() {
   local prompt="$1" def="${2:-y}" ans="" hint="[Y/n]"
+  if [ "$YES" = 1 ]; then
+    [ "$def" = "y" ]
+    return
+  fi
   [ "$def" = "n" ] && hint="[y/N]"
   printf '%s %s ' "$prompt" "$hint"
-  read -r ans || ans=""
+  read_line ans
   ans=$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')
   if [ -z "$ans" ]; then [ "$def" = "y" ]; return; fi
   [ "$ans" = "y" ] || [ "$ans" = "yes" ]
 }
 
+ensure_macos_podman_machine() {
+  podman info >/dev/null 2>&1 && return 0
+  if ! podman machine list --format '{{.Name}}' 2>/dev/null | grep -q .; then
+    echo "==> Initializing Podman machine (this downloads the Linux VM image once)..."
+    podman machine init || true
+  fi
+  echo "==> Starting Podman machine..."
+  podman machine start || true
+  podman info >/dev/null 2>&1
+}
+
 detect_container_engine() {
   CTR=""
   if [ -n "$FORCE_ENGINE" ]; then
-    command -v "$FORCE_ENGINE" >/dev/null 2>&1 && "$FORCE_ENGINE" info >/dev/null 2>&1 && { CTR="$FORCE_ENGINE"; return 0; }
+    if command -v "$FORCE_ENGINE" >/dev/null 2>&1; then
+      if [ "$FORCE_ENGINE" = "podman" ] && [ "$HOST_OS" = "macos" ]; then
+        ensure_macos_podman_machine && { CTR="podman"; return 0; }
+      elif "$FORCE_ENGINE" info >/dev/null 2>&1; then
+        CTR="$FORCE_ENGINE"; return 0
+      fi
+    fi
     return 1
   fi
   if command -v podman >/dev/null 2>&1; then
     podman info >/dev/null 2>&1 && { CTR="podman"; return 0; }
     if [ "$HOST_OS" = "macos" ]; then
-      podman machine start >/dev/null 2>&1 || true
-      podman info >/dev/null 2>&1 && { CTR="podman"; return 0; }
+      ensure_macos_podman_machine && { CTR="podman"; return 0; }
     fi
   fi
   command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && { CTR="docker"; return 0; }
@@ -111,30 +152,86 @@ detect_host_nix() {
   return 1
 }
 
+resolve_macos_podman_pkg_url() {
+  local arch pkg_arch pkg_url=""
+  arch=$(uname -m)
+  case "$arch" in
+    arm64|aarch64) pkg_arch="arm64" ;;
+    x86_64|amd64) pkg_arch="amd64" ;;
+    *) pkg_arch="$arch" ;;
+  esac
+  pkg_url=$(curl -fsSL "https://api.github.com/repos/containers/podman/releases/latest" 2>/dev/null \
+    | grep -Eo "https://[^\"]*podman-installer-macos-(universal|${pkg_arch})\\.pkg" | head -n 1 || true)
+  if [ -z "$pkg_url" ]; then
+    pkg_url=$(curl -fsSL "https://api.github.com/repos/containers/podman/releases?per_page=15" 2>/dev/null \
+      | grep -Eo "https://[^\"]*podman-installer-macos-(universal|${pkg_arch})\\.pkg" | head -n 1 || true)
+  fi
+  printf '%s' "$pkg_url"
+}
+
 install_container_engine() {
   local has_admin="$1"
   if [ "$HOST_OS" = "macos" ]; then
     echo "Neither Podman nor Docker is running on this Mac."
     if command -v brew >/dev/null 2>&1 && ask_yn "Install Podman via Homebrew and start a Podman machine?" y; then
-      brew install podman && podman machine init && podman machine start && CTR="podman" && return 0
-    elif [ "$has_admin" = "1" ] && ask_yn "Download and install the official Podman macOS .pkg installer?" y; then
-      local arch pkg_pat pkg_url tmp_pkg
-      arch=$(uname -m)
-      pkg_pat="podman-installer-macos-universal.pkg"
-      pkg_url=$(curl -fsSL "https://api.github.com/repos/containers/podman/releases/latest" \
-        | grep -Eo "https://[^\"]*(podman-installer-macos-(universal|${arch})\\.pkg)" | head -n 1 || true)
+      brew install podman
+      eval "$(brew shellenv)" 2>/dev/null || true
+      if ensure_macos_podman_machine; then
+        CTR="podman"
+        return 0
+      fi
+    fi
+    local pkg_url tmp_dir tmp_pkg tmp_expand podman_root
+    if [ "$has_admin" = "1" ] && ask_yn "Download and install the official Podman macOS .pkg installer?" y; then
+      pkg_url=$(resolve_macos_podman_pkg_url)
       if [ -z "$pkg_url" ]; then
         echo "Could not resolve Podman macOS .pkg release URL. Install from https://podman.io/docs/installation" >&2
         return 1
       fi
-      tmp_pkg=$(mktemp /tmp/podman-installer.XXXXXX.pkg)
+      echo "==> Downloading ${pkg_url}..."
+      tmp_dir=$(mktemp -d /tmp/podman-installer.XXXXXX)
+      tmp_pkg="$tmp_dir/podman-installer.pkg"
       curl -fL "$pkg_url" -o "$tmp_pkg"
       sudo installer -pkg "$tmp_pkg" -target /
-      find "$tmp_pkg" -maxdepth 0 -delete 2>/dev/null || true
+      find "$tmp_dir" -depth -delete 2>/dev/null || true
       export PATH="/opt/podman/bin:/usr/local/bin:$PATH"
-      podman machine init
-      podman machine start
-      detect_container_engine && return 0
+      if ensure_macos_podman_machine; then
+        CTR="podman"
+        return 0
+      fi
+    elif [ "$has_admin" = "0" ] && ask_yn "Download and extract Podman into ~/.local/podman (no admin required) and start a Podman machine?" y; then
+      pkg_url=$(resolve_macos_podman_pkg_url)
+      if [ -z "$pkg_url" ]; then
+        echo "Could not resolve Podman macOS .pkg release URL. Install from https://podman.io/docs/installation" >&2
+        return 1
+      fi
+      echo "==> Downloading ${pkg_url}..."
+      tmp_expand=$(mktemp -d /tmp/podman-expand.XXXXXX)
+      tmp_pkg="$tmp_expand/podman-installer.pkg"
+      curl -fL "$pkg_url" -o "$tmp_pkg"
+      pkgutil --expand-full "$tmp_pkg" "$tmp_expand/expanded"
+      find "$tmp_pkg" -maxdepth 0 -delete 2>/dev/null || true
+      podman_root=$(find "$tmp_expand/expanded" -type d -path "*/opt/podman" | head -n 1 || true)
+      if [ -z "$podman_root" ] || [ ! -x "$podman_root/bin/podman" ]; then
+        find "$tmp_expand" -depth -delete 2>/dev/null || true
+        echo "Could not locate podman binary inside macOS .pkg payload." >&2
+        return 1
+      fi
+      mkdir -p "$HOME/.local/podman" "$HOME/.config/containers"
+      cp -R "$podman_root/." "$HOME/.local/podman/"
+      find "$tmp_expand" -depth -delete 2>/dev/null || true
+      if [ ! -f "$HOME/.config/containers/containers.conf" ] || ! grep -q "helper_binaries_dir" "$HOME/.config/containers/containers.conf" 2>/dev/null; then
+        cat >>"$HOME/.config/containers/containers.conf" <<EOF
+
+[engine]
+helper_binaries_dir = ["$HOME/.local/podman/bin", "$HOME/.local/podman/libexec/podman"]
+EOF
+      fi
+      export PATH="$HOME/.local/podman/bin:$PATH"
+      if ensure_macos_podman_machine; then
+        CTR="podman"
+        return 0
+      fi
     fi
     echo "Install Podman (https://podman.io/docs/installation) or run with --native-nix. Guide: ${MANUAL_GUIDE_URL}" >&2
     return 1
@@ -151,9 +248,12 @@ install_container_engine() {
   echo "  [1] Install Podman (recommended)"
   echo "  [2] Install Docker"
   echo "  [3] Cancel"
-  printf 'Select [1-3] (default: 1): '
-  read -r c || c="1"
-  [ -z "$c" ] && c="1"
+  local c="1"
+  if [ "$YES" = 0 ]; then
+    printf 'Select [1-3] (default: 1): '
+    read_line c
+    [ -z "$c" ] && c="1"
+  fi
   [ "$c" = "3" ] && return 1
   local want="podman"; [ "$c" = "2" ] && want="docker"
   case " $id $like " in
@@ -198,7 +298,7 @@ HAS_ADMIN=1
 HAS_HOST_NIX=0
 detect_host_nix && HAS_HOST_NIX=1 || true
 
-if [ "$YES" = 0 ] && [ -t 0 ]; then
+if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ]; then
   if [ "$NATIVE_NIX" = 0 ] && [ "$HAS_HOST_NIX" = 1 ]; then
     nix_ver=$(nix --version 2>/dev/null || echo "nix")
     if ask_yn "Existing Nix installation detected (${nix_ver}). Use your existing host Nix instead of a container?" y; then
@@ -213,7 +313,8 @@ if [ "$YES" = 0 ] && [ -t 0 ]; then
     echo "  [2] Native host Nix     (required for local native macOS Metal builds)"
     def_m=$([ "$HOST_OS" = "macos" ] && echo 2 || echo 1)
     printf 'Select [1/2] (default: %s): ' "$def_m"
-    read -r m || m="$def_m"
+    m=""
+    read_line m
     [ "${m:-$def_m}" = "2" ] && NATIVE_NIX=1
   fi
 fi
@@ -238,12 +339,12 @@ if [ "$NATIVE_NIX" = 1 ]; then
     run "${TUI_FLAKE}/${TUI_BRANCH}" -- \
     --host-os "$HOST_OS" --backend native --has-admin "$HAS_ADMIN" --branch "$CIV3R_BRANCH" \
     --jobs "$JOBS" --repo-dir "${HOME}/Civ3Renderer" --state-dir "${HOME}/.config/civ3r-installer" \
-    --log-file "${HOME}/.cache/civ3r-installer.log" "${EXTRA_TUI_ARGS[@]}"
+    --log-file "${HOME}/.cache/civ3r-installer.log" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
 fi
 
 CTR=""
 if [ "$DRY_RUN" = 0 ]; then
-  detect_container_engine || { [ "$YES" = 0 ] && [ -t 0 ] && install_container_engine "$HAS_ADMIN"; } || {
+  detect_container_engine || { { [ "$HAS_TTY" = 1 ] || [ "$YES" = 1 ]; } && install_container_engine "$HAS_ADMIN"; } || {
     echo "Podman or Docker is required. See ${MANUAL_GUIDE_URL}." >&2; exit 1
   }
 else
@@ -296,10 +397,10 @@ if [ "$DRY_RUN" = 0 ]; then
     -v "${WORK_VOLUME}:/work" \
     -v "${NIX_VOLUME}:/nix" \
     -v "${RPC_DIR}:/host-rpc${RPC_MOUNT_OPT}" \
-    "${SSH_MOUNT_ARGS[@]}" \
+    ${SSH_MOUNT_ARGS[@]+"${SSH_MOUNT_ARGS[@]}"} \
     "$IMAGE" sleep infinity >/dev/null
 
-  if [ "$YES" = 0 ] && [ -t 0 ] && [ -z "$JOBS" ]; then
+  if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ] && [ -z "$JOBS" ]; then
     echo "(Prefetching Civ3Renderer Nix evaluation in the background...)"
     (
       "$CTR" exec -e HOME=/work/home "$CONTAINER_NAME" sh -c "
@@ -316,9 +417,10 @@ fi
 if [ -z "$JOBS" ]; then
   TOTAL_CPUS=$(detect_cpus)
   DEF_JOBS=$(( TOTAL_CPUS > 2 ? TOTAL_CPUS - 2 : TOTAL_CPUS ))
-  if [ "$YES" = 0 ] && [ -t 0 ]; then
+  if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ]; then
     printf 'How many CPU cores/jobs should compilation use? [1-%s] (default: %s): ' "$TOTAL_CPUS" "$DEF_JOBS"
-    read -r jp || jp=""
+    jp=""
+    read_line jp
     JOBS="${jp:-$DEF_JOBS}"
   else
     JOBS="$TOTAL_CPUS"
@@ -382,24 +484,32 @@ saved_prog=$("$CTR" exec "$CONTAINER_NAME" sh -c 'cat /work/.prefetched-build-pr
 [ -n "$saved_prog" ] && [ "$HOST_OS" = "linux" ] && tui_args+=(--saved-build-prog "$saved_prog")
 
 tty_flags=(-i)
-[ -t 0 ] && [ -t 1 ] && tty_flags=(-it)
+[ "$HAS_TTY" = 1 ] && [ -t 1 ] && tty_flags=(-it)
+
+run_in_container() {
+  if [ ! -t 0 ] && [ "$HAS_TTY" = 1 ]; then
+    "$CTR" exec "${tty_flags[@]}" "$@" </dev/tty
+  else
+    "$CTR" exec "${tty_flags[@]}" "$@"
+  fi
+}
 
 # Fast-path: run existing Rust TUI immediately if already compiled in /work/bin!
 if "$CTR" exec "$CONTAINER_NAME" test -x /work/bin/civ3r-installer-tui; then
-  "$CTR" exec "${tty_flags[@]}" \
+  run_in_container \
     -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup -e CARGO_BUILD_JOBS="$JOBS" \
-    "${SSH_ENV_ARGS[@]}" "$CONTAINER_NAME" \
-    /work/bin/civ3r-installer-tui "${tui_args[@]}" "${EXTRA_TUI_ARGS[@]}"
+    ${SSH_ENV_ARGS[@]+"${SSH_ENV_ARGS[@]}"} "$CONTAINER_NAME" \
+    /work/bin/civ3r-installer-tui "${tui_args[@]}" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
 else
   curl -fsSL "$TUI_RAW_URL" -o "$RPC_DIR/bootstrap-in-container.sh"
   "$CTR" cp "$RPC_DIR/bootstrap-in-container.sh" "${CONTAINER_NAME}:/work/bootstrap-in-container.sh"
   "$CTR" exec "$CONTAINER_NAME" chmod 0755 /work/bootstrap-in-container.sh
-  "$CTR" exec "${tty_flags[@]}" \
+  run_in_container \
     -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup \
     -e CIV3R_JOBS="$JOBS" -e CIV3R_NO_TUI="$NO_TUI" \
     -e CIV3R_TUI_FLAKE="$TUI_FLAKE" -e CIV3R_TUI_BRANCH="$TUI_BRANCH" \
-    "${SSH_ENV_ARGS[@]}" "$CONTAINER_NAME" \
-    bash /work/bootstrap-in-container.sh "${tui_args[@]}" "${EXTRA_TUI_ARGS[@]}"
+    ${SSH_ENV_ARGS[@]+"${SSH_ENV_ARGS[@]}"} "$CONTAINER_NAME" \
+    bash /work/bootstrap-in-container.sh "${tui_args[@]}" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
 fi
 
 if [ -f "$RPC_DIR/delete-env" ]; then
