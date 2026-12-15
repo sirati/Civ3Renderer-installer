@@ -259,11 +259,17 @@ function Test-EngineReady {
     try { $null = & $Cmd info 2>$null; return ($LASTEXITCODE -eq 0) } catch { return $false }
 }
 
+$script:PodmanWasRunning = 0
+
 function Resolve-ContainerEngine {
-    if ($Engine -eq "Podman") { if (Test-EngineReady "podman") { return "podman" } else { return "" } }
+    if ($Engine -eq "Podman") {
+        if (Test-EngineReady "podman") { $script:PodmanWasRunning = 1; return "podman" }
+        return ""
+    }
     if ($Engine -eq "Docker") { if (Test-EngineReady "docker") { return "docker" } else { return "" } }
     if (Get-Command "podman" -ErrorAction SilentlyContinue) {
-        if (Test-EngineReady "podman") { return "podman" }
+        if (Test-EngineReady "podman") { $script:PodmanWasRunning = 1; return "podman" }
+        $script:PodmanWasRunning = 0
         $null = Invoke-Subtask -Label "Starting Podman machine" -FilePath "podman" -ArgumentList @("machine", "start") -AllowFailure
         if (Test-EngineReady "podman") { return "podman" }
     }
@@ -278,8 +284,8 @@ Write-Host "====================================================================
 Write-Host ""
 Write-Host "What this script will do:" -ForegroundColor Yellow
 Write-Host "  1. Ensure Podman (preferred) or Docker is running (offering install if missing)."
-Write-Host "  2. Start a persistent 'nixos/nix' container with a host command bridge (/host-rpc)"
-Write-Host "     so the in-container Rust TUI can locate Civilization III and install onto Windows."
+Write-Host "  2. Start a 'nixos/nix' build container (shut down automatically on exit) with"
+Write-Host "     a host command bridge (/host-rpc) so the Rust TUI can locate Civilization III and install onto Windows."
 Write-Host "  3. Launch the shared Rust installer TUI (compiling it on first run)."
 Write-Host ""
 Write-Host "Prefer manual commands?  $ManualGuideUrl" -ForegroundColor Cyan
@@ -350,7 +356,10 @@ if ([string]::IsNullOrWhiteSpace($Ctr)) {
 }
 Write-Host "  [OK] Container runtime ready ($Ctr)" -ForegroundColor Green
 
-$RpcDir   = Join-Path $DataRoot ("rpc-" + $PID)
+$RpcDir             = Join-Path $DataRoot ("rpc-" + $PID)
+$HostLogDir         = Join-Path $DataRoot "logs"
+$HostLogFile        = Join-Path $HostLogDir "civ3r-installer.log"
+$HostBootstrapLog   = Join-Path $HostLogDir "civ3r-bootstrap-tui.log"
 $TotalCpus = [Math]::Max(1, [Environment]::ProcessorCount)
 $EffectiveJobs = if ($Jobs -gt 0) { [Math]::Min($TotalCpus, $Jobs) } else { 0 }
 
@@ -360,6 +369,7 @@ $PrefetchJob = $null
 try {
     if (-not $DryRun) {
         New-Item -ItemType Directory -Path $RpcDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $HostLogDir -Force | Out-Null
         $null = & $Ctr volume inspect $WorkVolume 2>$null
         if ($LASTEXITCODE -ne 0) { $null = & $Ctr volume create $WorkVolume 2>$null }
         $null = & $Ctr volume inspect $NixVolume 2>$null
@@ -368,15 +378,15 @@ try {
         if ($LASTEXITCODE -ne 0) {
             $null = Invoke-Subtask -Label "Downloading nixos/nix build image" -FilePath $Ctr -ArgumentList @("pull", $Image)
         }
-        # Recreate thin container wrapper on persistent volumes so /host-rpc is mounted cleanly.
+        # Recreate thin container wrapper on persistent volumes so /host-rpc and /host-logs are mounted cleanly.
         $null = & $Ctr rm -f $ContainerName 2>$null
         $null = Invoke-Subtask -Label "Starting Nix build container" -FilePath $Ctr `
-            -ArgumentList @("run", "-d", "--name", $ContainerName, "-v", "${WorkVolume}:/work", "-v", "${NixVolume}:/nix", "-v", "${RpcDir}:/host-rpc", $Image, "sleep", "infinity")
+            -ArgumentList @("run", "-d", "--name", $ContainerName, "-v", "${WorkVolume}:/work", "-v", "${NixVolume}:/nix", "-v", "${RpcDir}:/host-rpc", "-v", "${HostLogDir}:/host-logs", $Image, "sleep", "infinity")
 
         if ((-not $Yes) -and (-not [Console]::IsInputRedirected) -and $EffectiveJobs -le 0) {
             $PrefetchJob = Start-Job -ScriptBlock {
                 param($c, $cn, $ref, $br)
-                $sh = "set -eu`nmkdir -p /etc/nix /work/home`ngrep -q experimental-features /etc/nix/nix.conf 2>/dev/null || printf 'experimental-features = nix-command flakes\nsandbox = false\n' >> /etc/nix/nix.conf`nprog=`$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true)`n[ -n `"`$prog`" ] && printf '%s\n' `"`$prog`" > /work/.prefetched-build-prog || true`n"
+                $sh = "set -eu`nmkdir -p /etc/nix /work/home`ngrep -q experimental-features /etc/nix/nix.conf 2>/dev/null || printf 'experimental-features = nix-command flakes\nsandbox = false\n' >> /etc/nix/nix.conf`nsys=`$(nix --extra-experimental-features 'nix-command flakes' eval --impure --raw --expr builtins.currentSystem 2>/dev/null || true)`n[ -n `"`$sys`" ] || exit 0`nprog=`$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '$ref/$br#apps.'`"`$sys`"`'.build-windows.program' 2>/dev/null || true)`n[ -n `"`$prog`" ] && printf '%s\n' `"`$prog`" > /work/.prefetched-build-prog || true`n"
                 $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sh))
                 & $c exec -e HOME=/work/home $cn sh -c "printf '%s' '$b64' | base64 -d | sh"
             } -ArgumentList $Ctr, $ContainerName, $Civ3rFlake, $Branch
@@ -447,10 +457,13 @@ try {
 
     $tuiArgs = @(
         "--host-os", "windows", "--backend", $Ctr, "--container-name", $ContainerName,
+        "--work-volume", $WorkVolume, "--nix-volume", $NixVolume,
+        "--podman-was-running", [string]$script:PodmanWasRunning,
         "--has-admin", [string]$HasAdmin, "--branch", $Branch, "--tui-branch", $TuiBranch,
         "--jobs", [string]$EffectiveJobs, "--repo-dir", "/work/Civ3Renderer",
         "--state-dir", "/work/state", "--tui-bin", "/work/bin/civ3r-installer-tui",
-        "--host-rpc-dir", "/host-rpc", "--log-file", "/work/civ3r-installer.log", "--no-sandbox"
+        "--host-rpc-dir", "/host-rpc", "--log-file", "/host-logs/civ3r-installer.log",
+        "--host-log-file", $HostLogFile, "--no-sandbox"
     )
     if ($Yes) { $tuiArgs += "--yes" }
     if ($NoTui) { $tuiArgs += "--no-tui" }
@@ -479,18 +492,18 @@ try {
             "-e", "HOME=/work/home", "-e", "CARGO_HOME=/work/cargo", "-e", "RUSTUP_HOME=/work/rustup",
             "-e", "CIV3R_JOBS=$EffectiveJobs", "-e", "CIV3R_NO_TUI=$noTuiVal",
             "-e", "CIV3R_TUI_FLAKE=$TuiFlake", "-e", "CIV3R_TUI_BRANCH=$TuiBranch",
+            "-e", "CIV3R_HOST_BOOTSTRAP_LOG=$HostBootstrapLog",
             $ContainerName, "bash", "/work/bootstrap-in-container.sh"
         ) + $tuiArgs
         & $Ctr @execArgs
         if ($LASTEXITCODE -ne 0) { throw "bootstrap-in-container.sh exited with $LASTEXITCODE." }
     }
-
-    if (Test-Path -LiteralPath (Join-Path $RpcDir "delete-env")) {
-        $null = Invoke-Subtask -Label "Removing build container" -FilePath $Ctr -ArgumentList @("rm", "-f", $ContainerName) -AllowFailure
-        $null = Invoke-Subtask -Label "Removing build volumes" -FilePath $Ctr -ArgumentList @("volume", "rm", $WorkVolume, $NixVolume) -AllowFailure
-    }
 } finally {
     if ($null -ne $RpcJob) { Stop-Job $RpcJob -ErrorAction SilentlyContinue; Remove-Job $RpcJob -Force -ErrorAction SilentlyContinue }
     if ($null -ne $PrefetchJob) { Stop-Job $PrefetchJob -ErrorAction SilentlyContinue; Remove-Job $PrefetchJob -Force -ErrorAction SilentlyContinue }
+    $postExit = Join-Path $RpcDir "post-exit.ps1"
+    if (Test-Path -LiteralPath $postExit) {
+        try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $postExit } catch {}
+    }
     if (Test-Path -LiteralPath $RpcDir) { Remove-Item -LiteralPath $RpcDir -Recurse -Force -ErrorAction SilentlyContinue }
 }

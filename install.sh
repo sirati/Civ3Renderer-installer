@@ -306,8 +306,12 @@ ask_yn() {
   [ "$ans" = "y" ] || [ "$ans" = "yes" ]
 }
 
+PODMAN_WAS_RUNNING=0
+
 ensure_macos_podman_machine() {
-  podman info >/dev/null 2>&1 && return 0
+  if podman info >/dev/null 2>&1; then
+    return 0
+  fi
   if ! podman machine list --format '{{.Name}}' 2>/dev/null | grep -q .; then
     run_subtask "Initializing Podman Linux VM (one-time download)" podman machine init || true
   fi
@@ -320,16 +324,26 @@ detect_container_engine() {
   if [ -n "$FORCE_ENGINE" ]; then
     if command -v "$FORCE_ENGINE" >/dev/null 2>&1; then
       if [ "$FORCE_ENGINE" = "podman" ] && [ "$HOST_OS" = "macos" ]; then
+        if podman info >/dev/null 2>&1; then
+          PODMAN_WAS_RUNNING=1
+          CTR="podman"; return 0
+        fi
+        PODMAN_WAS_RUNNING=0
         ensure_macos_podman_machine && { CTR="podman"; return 0; }
       elif "$FORCE_ENGINE" info >/dev/null 2>&1; then
+        [ "$FORCE_ENGINE" = "podman" ] && PODMAN_WAS_RUNNING=1
         CTR="$FORCE_ENGINE"; return 0
       fi
     fi
     return 1
   fi
   if command -v podman >/dev/null 2>&1; then
-    podman info >/dev/null 2>&1 && { CTR="podman"; return 0; }
+    if podman info >/dev/null 2>&1; then
+      PODMAN_WAS_RUNNING=1
+      CTR="podman"; return 0
+    fi
     if [ "$HOST_OS" = "macos" ]; then
+      PODMAN_WAS_RUNNING=0
       ensure_macos_podman_machine && { CTR="podman"; return 0; }
     fi
   fi
@@ -497,9 +511,9 @@ cat <<EOF
 
 What this script will do:
   1. Ensure Podman (preferred) or Docker is running (or use native Nix).
-  2. Start a persistent 'nixos/nix' container with SSH agent forwarding and a
-     host command bridge (/host-rpc) so the in-container Rust TUI can detect
-     your game folder and install artifacts onto this host dynamically.
+  2. Start a 'nixos/nix' build container (shut down automatically on exit) with
+     SSH agent forwarding and a host command bridge (/host-rpc) so the Rust TUI
+     can detect your game folder and install artifacts onto this host dynamically.
   3. Launch the shared Rust installer TUI (compiling it on first run).
 
 Prefer manual commands?  ${MANUAL_GUIDE_URL}
@@ -543,12 +557,11 @@ if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ]; then
     echo ""
     echo "2. Choose rootless container (recommended) or native host Nix:"
     echo "  [1] Rootless container  (Podman/Docker 'nixos/nix'; easiest cleanup)"
-    echo "  [2] Native host Nix     (required for local native macOS Metal builds)"
-    def_m=$([ "$HOST_OS" = "macos" ] && [ "$HAS_EXISTING_CTR" = 0 ] && echo 2 || echo 1)
-    printf 'Select [1/2] (default: %s): ' "$def_m"
+    echo "  [2] Native host Nix     (installs Nix directly on this host)"
+    printf 'Select [1/2] (default: 1): '
     m=""
     read_line m
-    [ "${m:-$def_m}" = "2" ] && NATIVE_NIX=1
+    [ "${m:-1}" = "2" ] && NATIVE_NIX=1
   fi
 fi
 
@@ -599,8 +612,11 @@ elif [ "$HOST_OS" = "macos" ] && [ "$CTR" = "docker" ]; then
   SSH_ENV_ARGS=(-e "SSH_AUTH_SOCK=/run/ssh-agent.sock")
 fi
 
-# Per-run private host RPC directory under $HOME/.cache (shared cleanly into macOS/Linux VMs)
+# Per-run private host RPC directory and persistent host logs directory under $HOME/.cache
 RPC_DIR="${HOME}/.cache/civ3r-rpc-$$"
+HOST_LOG_DIR="${HOME}/.cache/civ3r-logs"
+HOST_LOG_FILE="${HOST_LOG_DIR}/civ3r-installer.log"
+HOST_BOOTSTRAP_TUI_LOG="${HOST_LOG_DIR}/civ3r-bootstrap-tui.log"
 RPC_MOUNT_OPT=""
 if [ "$HOST_OS" = "linux" ] && command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
   RPC_MOUNT_OPT=":z"
@@ -609,37 +625,46 @@ RPC_PID=""
 PREFETCH_PID=""
 
 cleanup() {
+  local rc=$?
   [ -n "$RPC_PID" ] && kill "$RPC_PID" 2>/dev/null || true
   [ -n "$PREFETCH_PID" ] && kill "$PREFETCH_PID" 2>/dev/null || true
+  if [ -n "${RPC_DIR:-}" ] && [ -f "$RPC_DIR/post-exit.sh" ]; then
+    bash "$RPC_DIR/post-exit.sh" || true
+  fi
   if [ -d "$RPC_DIR" ]; then
     find "$RPC_DIR" -depth -delete 2>/dev/null || true
   fi
+  return "$rc"
 }
 trap cleanup EXIT
 
 if [ "$DRY_RUN" = 0 ]; then
-  mkdir -p "$RPC_DIR"
+  mkdir -p "$RPC_DIR" "$HOST_LOG_DIR"
   "$CTR" volume inspect "$WORK_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$WORK_VOLUME" >/dev/null 2>&1
   "$CTR" volume inspect "$NIX_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$NIX_VOLUME" >/dev/null 2>&1
   if ! "$CTR" image exists "$IMAGE" 2>/dev/null && ! "$CTR" image inspect "$IMAGE" >/dev/null 2>&1; then
     run_subtask "Downloading nixos/nix build image" "$CTR" pull "$IMAGE"
   fi
-  # Recreate thin container wrapper on persistent volumes so /host-rpc and SSH agent mounts are always fresh.
+  # Recreate thin container wrapper on persistent volumes so /host-rpc, /host-logs, and SSH mounts are always fresh.
   "$CTR" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   run_subtask "Starting Nix build container" \
     "$CTR" run -d --name "$CONTAINER_NAME" \
     -v "${WORK_VOLUME}:/work" \
     -v "${NIX_VOLUME}:/nix" \
     -v "${RPC_DIR}:/host-rpc${RPC_MOUNT_OPT}" \
+    -v "${HOST_LOG_DIR}:/host-logs${RPC_MOUNT_OPT}" \
     ${SSH_MOUNT_ARGS[@]+"${SSH_MOUNT_ARGS[@]}"} \
     "$IMAGE" sleep infinity
 
   if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ] && [ -z "$JOBS" ]; then
+    prefetch_app=$([ "$HOST_OS" = "macos" ] && echo "build-macos-dlls" || echo "build-linux")
     (
       "$CTR" exec -e HOME=/work/home "$CONTAINER_NAME" sh -c "
         mkdir -p /etc/nix /work/home
         grep -q experimental-features /etc/nix/nix.conf 2>/dev/null || printf 'experimental-features = nix-command flakes\nsandbox = false\n' >> /etc/nix/nix.conf
-        prog=\$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '${CIV3R_FLAKE}/${CIV3R_BRANCH}#apps.x86_64-linux.build-linux.program' 2>/dev/null || true)
+        sys=\$(nix --extra-experimental-features 'nix-command flakes' eval --impure --raw --expr builtins.currentSystem 2>/dev/null || true)
+        [ -n \"\$sys\" ] || exit 0
+        prog=\$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '${CIV3R_FLAKE}/${CIV3R_BRANCH}#apps.'\"\$sys\"'.${prefetch_app}.program' 2>/dev/null || true)
         [ -n \"\$prog\" ] && printf '%s\n' \"\$prog\" > /work/.prefetched-build-prog || true
       " >/dev/null 2>&1 || true
     ) &
@@ -707,6 +732,9 @@ tui_args=(
   --host-os "$HOST_OS"
   --backend "$CTR"
   --container-name "$CONTAINER_NAME"
+  --work-volume "$WORK_VOLUME"
+  --nix-volume "$NIX_VOLUME"
+  --podman-was-running "$PODMAN_WAS_RUNNING"
   --has-admin "$HAS_ADMIN"
   --branch "$CIV3R_BRANCH"
   --tui-branch "$TUI_BRANCH"
@@ -715,13 +743,14 @@ tui_args=(
   --state-dir /work/state
   --tui-bin /work/bin/civ3r-installer-tui
   --host-rpc-dir /host-rpc
-  --log-file /work/civ3r-installer.log
+  --log-file /host-logs/civ3r-installer.log
+  --host-log-file "$HOST_LOG_FILE"
   --no-sandbox
 )
 [ "$YES" = 1 ] && tui_args+=(--yes)
 [ "$NO_TUI" = 1 ] && tui_args+=(--no-tui)
 saved_prog=$("$CTR" exec "$CONTAINER_NAME" sh -c 'cat /work/.prefetched-build-prog 2>/dev/null || true' || true)
-[ -n "$saved_prog" ] && [ "$HOST_OS" = "linux" ] && tui_args+=(--saved-build-prog "$saved_prog")
+[ -n "$saved_prog" ] && tui_args+=(--saved-build-prog "$saved_prog")
 
 tty_flags=(-i)
 [ "$HAS_TTY" = 1 ] && [ -t 1 ] && tty_flags=(-it)
@@ -748,11 +777,7 @@ else
     -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup \
     -e CIV3R_JOBS="$JOBS" -e CIV3R_NO_TUI="$NO_TUI" \
     -e CIV3R_TUI_FLAKE="$TUI_FLAKE" -e CIV3R_TUI_BRANCH="$TUI_BRANCH" \
+    -e CIV3R_HOST_BOOTSTRAP_LOG="$HOST_BOOTSTRAP_TUI_LOG" \
     ${SSH_ENV_ARGS[@]+"${SSH_ENV_ARGS[@]}"} "$CONTAINER_NAME" \
     bash /work/bootstrap-in-container.sh "${tui_args[@]}" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
-fi
-
-if [ -f "$RPC_DIR/delete-env" ]; then
-  run_subtask "Removing build container and volumes" bash -c \
-    "\"$CTR\" rm -f \"$CONTAINER_NAME\" >/dev/null 2>&1 || true; \"$CTR\" volume rm \"$WORK_VOLUME\" \"$NIX_VOLUME\" >/dev/null 2>&1 || true"
 fi
