@@ -520,6 +520,7 @@ ARTIFACT_PATH=""
 ARTIFACT_KIND=""
 INSTALL_DEB="0"
 DELETE_ENV="0"
+ACTION_DRY_RUN="0"
 
 if "$CTR" cp "${CONTAINER_NAME}:/work/.civ3r-actions" "$act_tmp" 2>/dev/null; then
   while IFS='=' read -r k v; do
@@ -529,11 +530,12 @@ if "$CTR" cp "${CONTAINER_NAME}:/work/.civ3r-actions" "$act_tmp" 2>/dev/null; th
       ARTIFACT_KIND) ARTIFACT_KIND="$v" ;;
       INSTALL_DEB) INSTALL_DEB="$v" ;;
       DELETE_ENV) DELETE_ENV="$v" ;;
+      DRY_RUN) ACTION_DRY_RUN="$v" ;;
     esac
   done < "$act_tmp"
 fi
 
-if [ "$INSTALL_LOCATION" = "local" ] && [ -n "$ARTIFACT_PATH" ]; then
+if [ "$ACTION_DRY_RUN" != "1" ] && [ "$INSTALL_LOCATION" = "local" ] && [ -n "$ARTIFACT_PATH" ]; then
   mkdir -p "$OUT_DIR"
   if [ "$ARTIFACT_KIND" = "linux-deb" ]; then
     deb_name=$(basename "$ARTIFACT_PATH")

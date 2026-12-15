@@ -358,9 +358,10 @@ $null = & $Ctr cp "${ContainerName}:/work/.civ3r-actions" $ActionFileHost 2>$nul
 $actions = Parse-ActionFile -Path $ActionFileHost
 
 $isLocal = ($actions["INSTALL_LOCATION"] -ne "remote")
+$isActionDryRun = ($actions["DRY_RUN"] -eq "1")
 $artifactPath = $actions["ARTIFACT_PATH"]
 
-if ($isLocal -and (-not [string]::IsNullOrWhiteSpace($artifactPath))) {
+if ((-not $isActionDryRun) -and $isLocal -and (-not [string]::IsNullOrWhiteSpace($artifactPath))) {
     $resolvedGameDir = if (-not [string]::IsNullOrWhiteSpace($GameDir)) { $GameDir } else { $actions["GAME_DIR"] }
     $GameInfo = $null
     if (-not $BuildOnly) {
