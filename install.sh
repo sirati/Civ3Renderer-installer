@@ -77,6 +77,205 @@ EOF
   shift
 done
 
+LOG_DIR="${HOME}/.cache"
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="/tmp"
+BOOTSTRAP_LOG="${LOG_DIR}/civ3r-bootstrap.log"
+: > "$BOOTSTRAP_LOG" 2>/dev/null || BOOTSTRAP_LOG="/tmp/civ3r-bootstrap-$$.log"
+
+USE_PROGRESS=0
+if [ -t 1 ] && [ "$NO_TUI" = 0 ]; then
+  USE_PROGRESS=1
+fi
+
+# ---------------------------------------------------------------------------
+# Quiet subtask runner with live progress bar (Bash 3.2+ compatible).
+# Captures noisy package-manager / Podman / curl output into BOOTSTRAP_LOG,
+# displays a single clean progress bar with real subtask progress, and only
+# dumps recent log lines if the subtask fails.
+# ---------------------------------------------------------------------------
+format_duration() {
+  local s="$1"
+  printf '%02d:%02d' $((s / 60)) $((s % 60))
+}
+
+draw_bar_pct() {
+  local pct="$1" width=22 filled empty bar
+  [ "$pct" -lt 0 ] && pct=0
+  [ "$pct" -gt 100 ] && pct=100
+  filled=$(( (pct * width + 50) / 100 ))
+  [ "$filled" -gt "$width" ] && filled=$width
+  empty=$((width - filled))
+  bar="$(printf '%*s' "$filled" '' | tr ' ' '#')$(printf '%*s' "$empty" '' | tr ' ' '-')"
+  printf '[%s] %3d%%' "$bar" "$pct"
+}
+
+draw_bar_pulse() {
+  local tick="$1" width=22 seg=5 pos left right bar
+  local span=$((width - seg))
+  local cycle=$((span * 2))
+  pos=$((tick % cycle))
+  if [ "$pos" -gt "$span" ]; then
+    pos=$((cycle - pos))
+  fi
+  left="$pos"
+  right=$((span - pos))
+  bar="$(printf '%*s' "$left" '' | tr ' ' '-')$(printf '%*s' "$seg" '' | tr ' ' '=')$(printf '%*s' "$right" '' | tr ' ' '-')"
+  printf '[%s]     ' "$bar"
+}
+
+parse_subtask_progress() {
+  local log_file="$1"
+  local pct="" detail=""
+  [ -s "$log_file" ] || { printf '|\n'; return 0; }
+
+  # Normalize CR-updated lines and inspect the tail cleanly without dumping hashes.
+  local tail_txt
+  tail_txt=$(tr '\r' '\n' < "$log_file" 2>/dev/null | tail -n 80 || true)
+
+  # 1. Explicit percentage (curl -#, podman machine init, apt, pacman, etc.)
+  local last_pct
+  last_pct=$(printf '%s\n' "$tail_txt" | grep -Eo '[0-9]{1,3}(\.[0-9]+)?%' | tail -n 1 || true)
+  if [ -n "$last_pct" ]; then
+    pct="${last_pct%%%}"
+    pct="${pct%%.*}"
+    if [ "$pct" -gt 100 ] 2>/dev/null; then pct=100; fi
+  fi
+
+  # 2. Podman machine init / start phases (check before generic Downloading)
+  if printf '%s\n' "$tail_txt" | grep -qiE 'Downloading VM image|Extracting compressed file|Importing operating system|Machine init complete|Starting machine|Waiting for VM'; then
+    if printf '%s\n' "$tail_txt" | grep -qi 'Machine init complete'; then
+      pct=100; detail="ready"
+    elif printf '%s\n' "$tail_txt" | grep -qi 'Waiting for VM'; then
+      [ -z "$pct" ] && pct=75
+      detail="waiting for VM"
+    elif printf '%s\n' "$tail_txt" | grep -qi 'Starting machine'; then
+      [ -z "$pct" ] && pct=45
+      detail="starting VM"
+    elif printf '%s\n' "$tail_txt" | grep -qiE 'Extracting compressed|Importing operating system'; then
+      [ -z "$pct" ] && pct=80
+      detail="extracting VM image"
+    elif printf '%s\n' "$tail_txt" | grep -qi 'Downloading VM image'; then
+      detail="downloading VM image"
+    fi
+  # 3. Podman / Docker image pull phases (suppress all sha256 blob hashes)
+  elif printf '%s\n' "$tail_txt" | grep -qiE 'Copying blob|Copying config|Writing manifest|Storing signatures|Pulling from|Pull complete|Extracting'; then
+    local blobs=0
+    blobs=$(tr '\r' '\n' < "$log_file" 2>/dev/null | grep -ciE 'Copying blob|Pull complete|Already exists' || true)
+    if printf '%s\n' "$tail_txt" | grep -qiE 'Storing signatures|Status: Downloaded'; then
+      pct=98; detail="finalizing image"
+    elif printf '%s\n' "$tail_txt" | grep -qi 'Writing manifest'; then
+      pct=92; detail="writing manifest"
+    elif printf '%s\n' "$tail_txt" | grep -qi 'Copying config'; then
+      pct=86; detail="saving image config"
+    elif printf '%s\n' "$tail_txt" | grep -qi 'Extracting'; then
+      [ -z "$pct" ] && pct=72
+      detail="extracting layers"
+    elif [ "$blobs" -gt 0 ]; then
+      if [ -z "$pct" ]; then
+        pct=$((15 + blobs * 10))
+        [ "$pct" -gt 82 ] && pct=82
+      fi
+      detail="layer ${blobs}"
+    else
+      detail="fetching image"
+    fi
+  # 4. Homebrew install phases (hide auto-update / New Formulae spam)
+  elif printf '%s\n' "$tail_txt" | grep -qiE '==> Fetching|==> Downloading|==> Pouring|==> Summary|==> Installing'; then
+    if printf '%s\n' "$tail_txt" | grep -qi '==> Summary'; then
+      pct=95; detail="finishing"
+    elif printf '%s\n' "$tail_txt" | grep -qi '==> Pouring'; then
+      [ -z "$pct" ] && pct=75
+      detail="installing packages"
+    elif printf '%s\n' "$tail_txt" | grep -qi '==> Installing'; then
+      [ -z "$pct" ] && pct=65
+      detail="installing packages"
+    elif printf '%s\n' "$tail_txt" | grep -qiE '==> Fetching|==> Downloading'; then
+      [ -z "$pct" ] && pct=35
+      detail="downloading packages"
+    fi
+  # 5. Linux package manager phases
+  elif printf '%s\n' "$tail_txt" | grep -qiE 'Setting up|Unpacking|Reading package lists|Installing|Downloading Packages|Verifying'; then
+    if printf '%s\n' "$tail_txt" | grep -qi 'Setting up'; then
+      [ -z "$pct" ] && pct=80
+      detail="configuring packages"
+    elif printf '%s\n' "$tail_txt" | grep -qiE 'Unpacking|Installing'; then
+      [ -z "$pct" ] && pct=55
+      detail="installing packages"
+    elif printf '%s\n' "$tail_txt" | grep -qiE 'Reading package lists|Downloading'; then
+      [ -z "$pct" ] && pct=25
+      detail="downloading packages"
+    fi
+  fi
+
+  printf '%s|%s\n' "$pct" "$detail"
+}
+
+run_subtask() {
+  local label="$1"
+  shift
+  local sub_log start_ts pid rc=0 tick=0
+  sub_log=$(mktemp "${TMPDIR:-/tmp}/civ3r-task.XXXXXX")
+  start_ts=$(date +%s)
+
+  printf '\n=== %s ===\n' "$label" >> "$BOOTSTRAP_LOG" 2>/dev/null || true
+
+  if [ "$USE_PROGRESS" = 0 ]; then
+    printf '==> %s...\n' "$label"
+    set +e
+    "$@" >"$sub_log" 2>&1
+    rc=$?
+    set -e
+    cat "$sub_log" >> "$BOOTSTRAP_LOG" 2>/dev/null || true
+    if [ "$rc" -ne 0 ]; then
+      printf '[!!] %s failed (see %s)\n' "$label" "$BOOTSTRAP_LOG" >&2
+      tail -n 25 "$sub_log" >&2 || true
+    else
+      printf '[OK] %s\n' "$label"
+    fi
+    rm -f "$sub_log"
+    return "$rc"
+  fi
+
+  set +e
+  "$@" >"$sub_log" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    local now elapsed el_str parsed pct detail bar suffix
+    now=$(date +%s)
+    elapsed=$((now - start_ts))
+    el_str=$(format_duration "$elapsed")
+    parsed=$(parse_subtask_progress "$sub_log")
+    pct="${parsed%%|*}"
+    detail="${parsed#*|}"
+    if [ -n "$pct" ]; then
+      bar=$(draw_bar_pct "$pct")
+    else
+      bar=$(draw_bar_pulse "$tick")
+    fi
+    suffix=""
+    [ -n "$detail" ] && suffix=" (${detail})"
+    printf '\r\033[K  \033[36m%s\033[0m  %s%s  \033[90m%s\033[0m' "$bar" "$label" "$suffix" "$el_str"
+    tick=$((tick + 1))
+    sleep 0.15
+  done
+  wait "$pid"
+  rc=$?
+  set -e
+
+  cat "$sub_log" >> "$BOOTSTRAP_LOG" 2>/dev/null || true
+  local end_el
+  end_el=$(format_duration $(( $(date +%s) - start_ts )))
+  if [ "$rc" -eq 0 ]; then
+    printf '\r\033[K  \033[32m[OK]\033[0m %s \033[90m(%s)\033[0m\n' "$label" "$end_el"
+  else
+    printf '\r\033[K  \033[31m[!!]\033[0m %s \033[90m(%s)\033[0m\n' "$label" "$end_el" >&2
+    printf '  Last output (full log: %s):\n' "$BOOTSTRAP_LOG" >&2
+    tr '\r' '\n' < "$sub_log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 20 | sed 's/^/    /' >&2 || true
+  fi
+  rm -f "$sub_log"
+  return "$rc"
+}
+
 detect_cpus() {
   if command -v nproc >/dev/null 2>&1; then nproc
   elif command -v sysctl >/dev/null 2>&1; then sysctl -n hw.ncpu
@@ -110,11 +309,9 @@ ask_yn() {
 ensure_macos_podman_machine() {
   podman info >/dev/null 2>&1 && return 0
   if ! podman machine list --format '{{.Name}}' 2>/dev/null | grep -q .; then
-    echo "==> Initializing Podman machine (this downloads the Linux VM image once)..."
-    podman machine init || true
+    run_subtask "Initializing Podman Linux VM (one-time download)" podman machine init || true
   fi
-  echo "==> Starting Podman machine..."
-  podman machine start || true
+  run_subtask "Starting Podman machine" podman machine start || true
   podman info >/dev/null 2>&1
 }
 
@@ -174,7 +371,9 @@ install_container_engine() {
   if [ "$HOST_OS" = "macos" ]; then
     echo "Neither Podman nor Docker is running on this Mac."
     if command -v brew >/dev/null 2>&1 && ask_yn "Install Podman via Homebrew and start a Podman machine?" y; then
-      brew install podman
+      run_subtask "Installing Podman via Homebrew" \
+        env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
+        brew install podman
       eval "$(brew shellenv)" 2>/dev/null || true
       if ensure_macos_podman_machine; then
         CTR="podman"
@@ -188,11 +387,11 @@ install_container_engine() {
         echo "Could not resolve Podman macOS .pkg release URL. Install from https://podman.io/docs/installation" >&2
         return 1
       fi
-      echo "==> Downloading ${pkg_url}..."
       tmp_dir=$(mktemp -d /tmp/podman-installer.XXXXXX)
       tmp_pkg="$tmp_dir/podman-installer.pkg"
-      curl -fL "$pkg_url" -o "$tmp_pkg"
-      sudo installer -pkg "$tmp_pkg" -target /
+      run_subtask "Downloading Podman macOS installer" curl -fL -# "$pkg_url" -o "$tmp_pkg"
+      sudo -v
+      run_subtask "Installing Podman macOS package" sudo installer -pkg "$tmp_pkg" -target /
       find "$tmp_dir" -depth -delete 2>/dev/null || true
       export PATH="/opt/podman/bin:/usr/local/bin:$PATH"
       if ensure_macos_podman_machine; then
@@ -205,11 +404,10 @@ install_container_engine() {
         echo "Could not resolve Podman macOS .pkg release URL. Install from https://podman.io/docs/installation" >&2
         return 1
       fi
-      echo "==> Downloading ${pkg_url}..."
       tmp_expand=$(mktemp -d /tmp/podman-expand.XXXXXX)
       tmp_pkg="$tmp_expand/podman-installer.pkg"
-      curl -fL "$pkg_url" -o "$tmp_pkg"
-      pkgutil --expand-full "$tmp_pkg" "$tmp_expand/expanded"
+      run_subtask "Downloading Podman macOS installer" curl -fL -# "$pkg_url" -o "$tmp_pkg"
+      run_subtask "Extracting Podman into ~/.local/podman" pkgutil --expand-full "$tmp_pkg" "$tmp_expand/expanded"
       find "$tmp_pkg" -maxdepth 0 -delete 2>/dev/null || true
       podman_root=$(find "$tmp_expand/expanded" -type d -path "*/opt/podman" | head -n 1 || true)
       if [ -z "$podman_root" ] || [ ! -x "$podman_root/bin/podman" ]; then
@@ -256,20 +454,35 @@ EOF
   fi
   [ "$c" = "3" ] && return 1
   local want="podman"; [ "$c" = "2" ] && want="docker"
+  # Prompt for sudo password cleanly before running quiet subtasks.
+  sudo -v
   case " $id $like " in
     *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*)
-      sudo apt-get update
-      [ "$want" = "podman" ] && sudo apt-get install -y podman uidmap slirp4netns || { sudo apt-get install -y docker.io && sudo systemctl enable --now docker; } ;;
+      run_subtask "Updating apt package index" sudo apt-get update
+      if [ "$want" = "podman" ]; then
+        run_subtask "Installing Podman" sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y podman uidmap slirp4netns
+      else
+        run_subtask "Installing Docker" sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io
+        run_subtask "Starting Docker service" sudo systemctl enable --now docker
+      fi ;;
     *" fedora "*|*" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*)
-      sudo dnf install -y "$want"; [ "$want" = "docker" ] && sudo systemctl enable --now docker ;;
+      run_subtask "Installing ${want}" sudo dnf install -y "$want"
+      [ "$want" = "docker" ] && run_subtask "Starting Docker service" sudo systemctl enable --now docker ;;
     *" arch "*|*" manjaro "*|*" endeavouros "*)
-      [ "$want" = "podman" ] && sudo pacman -Sy --noconfirm podman fuse-overlayfs slirp4netns || { sudo pacman -Sy --noconfirm docker && sudo systemctl enable --now docker; } ;;
+      if [ "$want" = "podman" ]; then
+        run_subtask "Installing Podman" sudo pacman -Sy --noconfirm podman fuse-overlayfs slirp4netns
+      else
+        run_subtask "Installing Docker" sudo pacman -Sy --noconfirm docker
+        run_subtask "Starting Docker service" sudo systemctl enable --now docker
+      fi ;;
     *" suse "*|*" opensuse "*|*" sles "*)
-      sudo zypper --non-interactive install "$want"; [ "$want" = "docker" ] && sudo systemctl enable --now docker ;;
+      run_subtask "Installing ${want}" sudo zypper --non-interactive install "$want"
+      [ "$want" = "docker" ] && run_subtask "Starting Docker service" sudo systemctl enable --now docker ;;
     *" alpine "*)
-      sudo apk add "$want"; [ "$want" = "docker" ] && sudo rc-service docker start || true ;;
+      run_subtask "Installing ${want}" sudo apk add "$want"
+      [ "$want" = "docker" ] && { run_subtask "Starting Docker service" sudo rc-service docker start || true; } ;;
     *" void "*)
-      sudo xbps-install -Sy "$want" ;;
+      run_subtask "Installing ${want}" sudo xbps-install -Sy "$want" ;;
     *)
       echo "Unrecognized distro '${pretty}'. Install Podman or Docker manually, then re-run." >&2; return 1 ;;
   esac
@@ -279,7 +492,7 @@ EOF
 cat <<EOF
 
 ==============================================================================
-  Civ3Renderer - Minimal Installer Bootstrap (${HOST_OS})
+  Civ3Renderer - Installer Bootstrap (${HOST_OS})
 ==============================================================================
 
 What this script will do:
@@ -294,14 +507,34 @@ Rust TUI source code:    ${TUI_SOURCE_URL}
 
 EOF
 
+detect_existing_installer_container() {
+  local c
+  for c in podman docker; do
+    command -v "$c" >/dev/null 2>&1 || continue
+    "$c" info >/dev/null 2>&1 || continue
+    if "$c" inspect "$CONTAINER_NAME" >/dev/null 2>&1 || "$c" volume inspect "$WORK_VOLUME" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 HAS_ADMIN=1
 HAS_HOST_NIX=0
+HAS_EXISTING_CTR=0
 detect_host_nix && HAS_HOST_NIX=1 || true
+detect_existing_installer_container && HAS_EXISTING_CTR=1 || true
 
 if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ]; then
   if [ "$NATIVE_NIX" = 0 ] && [ "$HAS_HOST_NIX" = 1 ]; then
     nix_ver=$(nix --version 2>/dev/null || echo "nix")
-    if ask_yn "Existing Nix installation detected (${nix_ver}). Use your existing host Nix instead of a container?" y; then
+    nix_def="y"
+    nix_prompt="Existing Nix installation detected (${nix_ver}). Use your existing host Nix instead of a container?"
+    if [ "$HAS_EXISTING_CTR" = 1 ]; then
+      nix_def="n"
+      nix_prompt="Existing Nix (${nix_ver}) and build container '${CONTAINER_NAME}' detected. Use host Nix instead of the existing container?"
+    fi
+    if ask_yn "$nix_prompt" "$nix_def"; then
       NATIVE_NIX=1
     fi
   fi
@@ -311,7 +544,7 @@ if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ]; then
     echo "2. Choose rootless container (recommended) or native host Nix:"
     echo "  [1] Rootless container  (Podman/Docker 'nixos/nix'; easiest cleanup)"
     echo "  [2] Native host Nix     (required for local native macOS Metal builds)"
-    def_m=$([ "$HOST_OS" = "macos" ] && echo 2 || echo 1)
+    def_m=$([ "$HOST_OS" = "macos" ] && [ "$HAS_EXISTING_CTR" = 0 ] && echo 2 || echo 1)
     printf 'Select [1/2] (default: %s): ' "$def_m"
     m=""
     read_line m
@@ -350,22 +583,20 @@ if [ "$DRY_RUN" = 0 ]; then
 else
   CTR="${FORCE_ENGINE:-podman}"
 fi
-echo "==> Using container runtime: ${CTR}"
+printf '  [OK] Container runtime ready (%s)\n' "$CTR"
 
-# Forward SSH agent socket into the container when present
+# Forward SSH agent socket into the container when supported by the runtime.
+# Note: on macOS, Podman runs inside a Linux VM whose virtiofs mounts do not
+# expose /var/run/com.apple.launchd.* Unix sockets, so bind-mounting macOS
+# SSH_AUTH_SOCK into Podman fails with statfs ENOENT.
 SSH_MOUNT_ARGS=()
 SSH_ENV_ARGS=()
 if [ "$HOST_OS" = "linux" ] && [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "${SSH_AUTH_SOCK}" ]; then
   SSH_MOUNT_ARGS=(-v "${SSH_AUTH_SOCK}:/run/ssh-agent.sock")
   SSH_ENV_ARGS=(-e "SSH_AUTH_SOCK=/run/ssh-agent.sock")
-elif [ "$HOST_OS" = "macos" ]; then
-  if [ "$CTR" = "docker" ]; then
-    SSH_MOUNT_ARGS=(-v "/run/host-services/ssh-auth.sock:/run/ssh-agent.sock")
-    SSH_ENV_ARGS=(-e "SSH_AUTH_SOCK=/run/ssh-agent.sock")
-  elif [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "${SSH_AUTH_SOCK}" ]; then
-    SSH_MOUNT_ARGS=(-v "${SSH_AUTH_SOCK}:/run/ssh-agent.sock")
-    SSH_ENV_ARGS=(-e "SSH_AUTH_SOCK=/run/ssh-agent.sock")
-  fi
+elif [ "$HOST_OS" = "macos" ] && [ "$CTR" = "docker" ]; then
+  SSH_MOUNT_ARGS=(-v "/run/host-services/ssh-auth.sock:/run/ssh-agent.sock")
+  SSH_ENV_ARGS=(-e "SSH_AUTH_SOCK=/run/ssh-agent.sock")
 fi
 
 # Per-run private host RPC directory under $HOME/.cache (shared cleanly into macOS/Linux VMs)
@@ -388,20 +619,22 @@ trap cleanup EXIT
 
 if [ "$DRY_RUN" = 0 ]; then
   mkdir -p "$RPC_DIR"
-  "$CTR" volume inspect "$WORK_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$WORK_VOLUME" >/dev/null
-  "$CTR" volume inspect "$NIX_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$NIX_VOLUME" >/dev/null
-  "$CTR" image exists "$IMAGE" 2>/dev/null || "$CTR" pull "$IMAGE"
+  "$CTR" volume inspect "$WORK_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$WORK_VOLUME" >/dev/null 2>&1
+  "$CTR" volume inspect "$NIX_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$NIX_VOLUME" >/dev/null 2>&1
+  if ! "$CTR" image exists "$IMAGE" 2>/dev/null && ! "$CTR" image inspect "$IMAGE" >/dev/null 2>&1; then
+    run_subtask "Downloading nixos/nix build image" "$CTR" pull "$IMAGE"
+  fi
   # Recreate thin container wrapper on persistent volumes so /host-rpc and SSH agent mounts are always fresh.
   "$CTR" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  "$CTR" run -d --name "$CONTAINER_NAME" \
+  run_subtask "Starting Nix build container" \
+    "$CTR" run -d --name "$CONTAINER_NAME" \
     -v "${WORK_VOLUME}:/work" \
     -v "${NIX_VOLUME}:/nix" \
     -v "${RPC_DIR}:/host-rpc${RPC_MOUNT_OPT}" \
     ${SSH_MOUNT_ARGS[@]+"${SSH_MOUNT_ARGS[@]}"} \
-    "$IMAGE" sleep infinity >/dev/null
+    "$IMAGE" sleep infinity
 
   if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ] && [ -z "$JOBS" ]; then
-    echo "(Prefetching Civ3Renderer Nix evaluation in the background...)"
     (
       "$CTR" exec -e HOME=/work/home "$CONTAINER_NAME" sh -c "
         mkdir -p /etc/nix /work/home
@@ -418,6 +651,7 @@ if [ -z "$JOBS" ]; then
   TOTAL_CPUS=$(detect_cpus)
   DEF_JOBS=$(( TOTAL_CPUS > 2 ? TOTAL_CPUS - 2 : TOTAL_CPUS ))
   if [ "$YES" = 0 ] && [ "$HAS_TTY" = 1 ]; then
+    echo ""
     printf 'How many CPU cores/jobs should compilation use? [1-%s] (default: %s): ' "$TOTAL_CPUS" "$DEF_JOBS"
     jp=""
     read_line jp
@@ -426,7 +660,13 @@ if [ -z "$JOBS" ]; then
     JOBS="$TOTAL_CPUS"
   fi
 fi
-[ -n "$PREFETCH_PID" ] && { wait "$PREFETCH_PID" 2>/dev/null || true; PREFETCH_PID=""; }
+if [ -n "$PREFETCH_PID" ]; then
+  if kill -0 "$PREFETCH_PID" 2>/dev/null; then
+    run_subtask "Finishing background Nix metadata prefetch" bash -c "while kill -0 $PREFETCH_PID 2>/dev/null; do sleep 0.15; done"
+  fi
+  wait "$PREFETCH_PID" 2>/dev/null || true
+  PREFETCH_PID=""
+fi
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "[dry-run] Would start '${CONTAINER_NAME}' (${CTR}, jobs=${JOBS}, rpc=${RPC_DIR}) and hand off to civ3r-installer-tui."
@@ -495,15 +735,15 @@ run_in_container() {
 }
 
 # Fast-path: run existing Rust TUI immediately if already compiled in /work/bin!
-if "$CTR" exec "$CONTAINER_NAME" test -x /work/bin/civ3r-installer-tui; then
+if "$CTR" exec "$CONTAINER_NAME" test -x /work/bin/civ3r-installer-tui 2>/dev/null; then
   run_in_container \
     -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup -e CARGO_BUILD_JOBS="$JOBS" \
     ${SSH_ENV_ARGS[@]+"${SSH_ENV_ARGS[@]}"} "$CONTAINER_NAME" \
     /work/bin/civ3r-installer-tui "${tui_args[@]}" ${EXTRA_TUI_ARGS[@]+"${EXTRA_TUI_ARGS[@]}"}
 else
-  curl -fsSL "$TUI_RAW_URL" -o "$RPC_DIR/bootstrap-in-container.sh"
-  "$CTR" cp "$RPC_DIR/bootstrap-in-container.sh" "${CONTAINER_NAME}:/work/bootstrap-in-container.sh"
-  "$CTR" exec "$CONTAINER_NAME" chmod 0755 /work/bootstrap-in-container.sh
+  run_subtask "Fetching container TUI bootstrapper" curl -fsSL -# "$TUI_RAW_URL" -o "$RPC_DIR/bootstrap-in-container.sh"
+  "$CTR" cp "$RPC_DIR/bootstrap-in-container.sh" "${CONTAINER_NAME}:/work/bootstrap-in-container.sh" >/dev/null 2>&1
+  "$CTR" exec "$CONTAINER_NAME" chmod 0755 /work/bootstrap-in-container.sh >/dev/null 2>&1
   run_in_container \
     -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup \
     -e CIV3R_JOBS="$JOBS" -e CIV3R_NO_TUI="$NO_TUI" \
@@ -513,8 +753,6 @@ else
 fi
 
 if [ -f "$RPC_DIR/delete-env" ]; then
-  echo "==> Deleting build container '${CONTAINER_NAME}' and volumes '${WORK_VOLUME}', '${NIX_VOLUME}'..."
-  "$CTR" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  "$CTR" volume rm "$WORK_VOLUME" "$NIX_VOLUME" >/dev/null 2>&1 || true
-  echo "Build container and volumes deleted."
+  run_subtask "Removing build container and volumes" bash -c \
+    "\"$CTR\" rm -f \"$CONTAINER_NAME\" >/dev/null 2>&1 || true; \"$CTR\" volume rm \"$WORK_VOLUME\" \"$NIX_VOLUME\" >/dev/null 2>&1 || true"
 fi

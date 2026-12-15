@@ -43,6 +43,216 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
+$DataRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Civ3Renderer" } else { Join-Path ([IO.Path]::GetTempPath()) "Civ3Renderer" }
+New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
+$BootstrapLog = Join-Path $DataRoot "bootstrap.log"
+[IO.File]::WriteAllText($BootstrapLog, "", [Text.Encoding]::UTF8)
+
+$UseProgress = (-not $NoTui) -and (-not [Console]::IsOutputRedirected)
+
+function Format-Duration {
+    param([TimeSpan]$Span)
+    return ("{0:00}:{1:00}" -f [int][Math]::Floor($Span.TotalMinutes), $Span.Seconds)
+}
+
+function Format-ProgressBar {
+    param([Nullable[int]]$Percent, [int]$Tick)
+    $width = 22
+    if ($null -ne $Percent) {
+        $p = [Math]::Max(0, [Math]::Min(100, [int]$Percent))
+        $filled = [int][Math]::Round(($p * $width) / 100.0)
+        $bar = ("#" * $filled) + ("-" * ($width - $filled))
+        return ("[{0}] {1,3}%" -f $bar, $p)
+    }
+    $seg = 5
+    $span = $width - $seg
+    $cycle = $span * 2
+    $pos = $Tick % $cycle
+    if ($pos -gt $span) { $pos = $cycle - $pos }
+    $bar = ("-" * $pos) + ("=" * $seg) + ("-" * ($span - $pos))
+    return ("[{0}]     " -f $bar)
+}
+
+function Get-SubtaskProgress {
+    param([string]$LogPath)
+    $pct = $null
+    $detail = ""
+    if (-not (Test-Path -LiteralPath $LogPath)) { return @{ Pct = $pct; Detail = $detail } }
+    try {
+        $raw = [IO.File]::ReadAllText($LogPath)
+    } catch {
+        return @{ Pct = $pct; Detail = $detail }
+    }
+    if ([string]::IsNullOrEmpty($raw)) { return @{ Pct = $pct; Detail = $detail } }
+    $norm = $raw -replace "`r", "`n"
+    $lines = $norm -split "`n"
+    $tailCount = [Math]::Min(80, $lines.Count)
+    $tail = ($lines[($lines.Count - $tailCount)..($lines.Count - 1)]) -join "`n"
+
+    # 1. Explicit percentage (curl -#, winget, podman machine init, etc.)
+    $pctMatches = [regex]::Matches($tail, '(\d{1,3})(?:\.\d+)?%')
+    if ($pctMatches.Count -gt 0) {
+        $v = [int]$pctMatches[$pctMatches.Count - 1].Groups[1].Value
+        if ($v -gt 100) { $v = 100 }
+        $pct = $v
+    }
+
+    # 2. Podman machine init / start phases (check before generic image pull)
+    if ($tail -match '(?i)Downloading VM image|Extracting compressed|Importing operating system|Machine init complete|Starting machine|Waiting for VM') {
+        if ($tail -match '(?i)Machine init complete') {
+            $pct = 100; $detail = "ready"
+        } elseif ($tail -match '(?i)Waiting for VM') {
+            if ($null -eq $pct) { $pct = 75 }
+            $detail = "waiting for VM"
+        } elseif ($tail -match '(?i)Starting machine') {
+            if ($null -eq $pct) { $pct = 45 }
+            $detail = "starting VM"
+        } elseif ($tail -match '(?i)Extracting compressed|Importing operating system') {
+            if ($null -eq $pct) { $pct = 80 }
+            $detail = "extracting VM image"
+        } elseif ($tail -match '(?i)Downloading VM image') {
+            $detail = "downloading VM image"
+        }
+    # 3. Podman / Docker image pull phases (suppress sha256 blob hashes)
+    } elseif ($tail -match '(?i)Copying blob|Copying config|Writing manifest|Storing signatures|Pulling from|Pull complete|Extracting') {
+        $blobs = ([regex]::Matches($norm, '(?i)Copying blob|Pull complete|Already exists')).Count
+        if ($tail -match '(?i)Storing signatures|Status: Downloaded') {
+            $pct = 98; $detail = "finalizing image"
+        } elseif ($tail -match '(?i)Writing manifest') {
+            $pct = 92; $detail = "writing manifest"
+        } elseif ($tail -match '(?i)Copying config') {
+            $pct = 86; $detail = "saving image config"
+        } elseif ($tail -match '(?i)Extracting') {
+            if ($null -eq $pct) { $pct = 72 }
+            $detail = "extracting layers"
+        } elseif ($blobs -gt 0) {
+            if ($null -eq $pct) { $pct = [Math]::Min(82, 15 + $blobs * 10) }
+            $detail = "layer $blobs"
+        } else {
+            $detail = "fetching image"
+        }
+    } elseif ($tail -match '(?i)Found .* \[|Downloading https?://|Successfully verified|Starting package install|Successfully installed') {
+        if ($tail -match '(?i)Successfully installed') {
+            $pct = 100; $detail = "installed"
+        } elseif ($tail -match '(?i)Starting package install') {
+            if ($null -eq $pct) { $pct = 75 }
+            $detail = "installing package"
+        } elseif ($tail -match '(?i)Successfully verified') {
+            if ($null -eq $pct) { $pct = 60 }
+            $detail = "verified installer"
+        } elseif ($tail -match '(?i)Downloading') {
+            if ($null -eq $pct) { $pct = 30 }
+            $detail = "downloading installer"
+        }
+    }
+
+    return @{ Pct = $pct; Detail = $detail }
+}
+
+function Quote-WinArg {
+    param([string]$Arg)
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    return '"' + ($Arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Invoke-Subtask {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [switch]$AllowFailure
+    )
+    $subOut = Join-Path $env:TEMP ("civ3r-sub-" + [Guid]::NewGuid().ToString("N") + ".out")
+    $subErr = Join-Path $env:TEMP ("civ3r-sub-" + [Guid]::NewGuid().ToString("N") + ".err")
+    $subLog = Join-Path $env:TEMP ("civ3r-sub-" + [Guid]::NewGuid().ToString("N") + ".log")
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [IO.File]::AppendAllText($BootstrapLog, "`r`n=== $Label ===`r`n", [Text.Encoding]::UTF8)
+
+    if (-not $UseProgress) {
+        Write-Host "==> $Label..." -ForegroundColor Cyan
+    }
+
+    $argStr = ($ArgumentList | ForEach-Object { Quote-WinArg $_ }) -join " "
+    $proc = $null
+    $rc = 1
+    try {
+        if ([string]::IsNullOrEmpty($argStr)) {
+            $proc = Start-Process -FilePath $FilePath -NoNewWindow -PassThru -RedirectStandardOutput $subOut -RedirectStandardError $subErr
+        } else {
+            $proc = Start-Process -FilePath $FilePath -ArgumentList $argStr -NoNewWindow -PassThru -RedirectStandardOutput $subOut -RedirectStandardError $subErr
+        }
+        $tick = 0
+        $lastLen = 0
+        while (-not $proc.HasExited) {
+            if ($UseProgress) {
+                $combined = ""
+                try {
+                    if (Test-Path -LiteralPath $subOut) {
+                        $fs = [IO.File]::Open($subOut, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                        $sr = New-Object IO.StreamReader($fs)
+                        $combined += $sr.ReadToEnd()
+                        $sr.Close(); $fs.Close()
+                    }
+                    if (Test-Path -LiteralPath $subErr) {
+                        $fs = [IO.File]::Open($subErr, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                        $sr = New-Object IO.StreamReader($fs)
+                        $combined += "`n" + $sr.ReadToEnd()
+                        $sr.Close(); $fs.Close()
+                    }
+                    [IO.File]::WriteAllText($subLog, $combined, [Text.Encoding]::UTF8)
+                } catch {}
+                $p = Get-SubtaskProgress $subLog
+                $bar = Format-ProgressBar -Percent $p.Pct -Tick $tick
+                $suffix = if ($p.Detail) { " ($($p.Detail))" } else { "" }
+                $el = Format-Duration $sw.Elapsed
+                $line = "  $bar  $Label$suffix  $el"
+                $pad = if ($lastLen -gt $line.Length) { " " * ($lastLen - $line.Length) } else { "" }
+                $lastLen = $line.Length
+                Write-Host -NoNewline ("`r" + $line + $pad)
+                $tick++
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        $proc.WaitForExit()
+        $rc = $proc.ExitCode
+    } finally {
+        $finalOut = ""
+        if (Test-Path -LiteralPath $subOut) { $finalOut += [IO.File]::ReadAllText($subOut); Remove-Item -LiteralPath $subOut -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $subErr) { $finalOut += "`n" + [IO.File]::ReadAllText($subErr); Remove-Item -LiteralPath $subErr -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $subLog) { Remove-Item -LiteralPath $subLog -Force -ErrorAction SilentlyContinue }
+        [IO.File]::AppendAllText($BootstrapLog, $finalOut, [Text.Encoding]::UTF8)
+
+        $el = Format-Duration $sw.Elapsed
+        if ($rc -eq 0) {
+            if ($UseProgress) {
+                $doneLine = "  [OK] $Label ($el)"
+                $pad = " " * [Math]::Max(0, 78 - $doneLine.Length)
+                Write-Host ("`r" + $doneLine + $pad) -ForegroundColor Green
+            } else {
+                Write-Host "[OK] $Label ($el)" -ForegroundColor Green
+            }
+        } else {
+            if ($UseProgress) {
+                $failLine = "  [!!] $Label ($el)"
+                $pad = " " * [Math]::Max(0, 78 - $failLine.Length)
+                Write-Host ("`r" + $failLine + $pad) -ForegroundColor Red
+            } else {
+                Write-Host "[!!] $Label ($el)" -ForegroundColor Red
+            }
+            if (-not $AllowFailure) {
+                Write-Host "  Last output (full log: $BootstrapLog):" -ForegroundColor Yellow
+                $tailLines = (($finalOut -replace "`r", "`n") -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                $tailLines | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+            }
+        }
+    }
+
+    if ($rc -ne 0 -and -not $AllowFailure) {
+        throw "$Label failed with exit code $rc (see $BootstrapLog)."
+    }
+    return $rc
+}
+
 function Test-EngineReady {
     param([string]$Cmd)
     if (-not (Get-Command $Cmd -ErrorAction SilentlyContinue)) { return $false }
@@ -54,7 +264,7 @@ function Resolve-ContainerEngine {
     if ($Engine -eq "Docker") { if (Test-EngineReady "docker") { return "docker" } else { return "" } }
     if (Get-Command "podman" -ErrorAction SilentlyContinue) {
         if (Test-EngineReady "podman") { return "podman" }
-        & podman machine start 2>$null | Out-Null
+        $null = Invoke-Subtask -Label "Starting Podman machine" -FilePath "podman" -ArgumentList @("machine", "start") -AllowFailure
         if (Test-EngineReady "podman") { return "podman" }
     }
     if (Test-EngineReady "docker") { return "docker" }
@@ -63,11 +273,11 @@ function Resolve-ContainerEngine {
 
 Write-Host ""
 Write-Host "==============================================================================" -ForegroundColor Cyan
-Write-Host "  Civ3Renderer - Minimal Installer Bootstrap (Windows)" -ForegroundColor White
+Write-Host "  Civ3Renderer - Installer Bootstrap (Windows)" -ForegroundColor White
 Write-Host "==============================================================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "What this script will do:" -ForegroundColor Yellow
-Write-Host "  1. Ensure Podman (preferred) or Docker is running (offering winget install if missing)."
+Write-Host "  1. Ensure Podman (preferred) or Docker is running (offering install if missing)."
 Write-Host "  2. Start a persistent 'nixos/nix' container with a host command bridge (/host-rpc)"
 Write-Host "     so the in-container Rust TUI can locate Civilization III and install onto Windows."
 Write-Host "  3. Launch the shared Rust installer TUI (compiling it on first run)."
@@ -102,33 +312,35 @@ if ([string]::IsNullOrWhiteSpace($Ctr)) {
         if ([string]::IsNullOrWhiteSpace($p)) { $p = "1" }
         if ($p.Trim() -eq "1") {
             if (Get-Command "winget" -ErrorAction SilentlyContinue) {
-                & winget install -e --id RedHat.Podman --accept-package-agreements --accept-source-agreements
+                $null = Invoke-Subtask -Label "Installing Podman via winget" -FilePath "winget" `
+                    -ArgumentList @("install", "-e", "--id", "RedHat.Podman", "--accept-package-agreements", "--accept-source-agreements")
             } else {
-                Write-Host "==> Downloading official Podman Windows installer from GitHub..." -ForegroundColor Cyan
                 $rel = Invoke-RestMethod "https://api.github.com/repos/containers/podman/releases/latest"
                 $asset = $rel.assets | Where-Object { $_.name -like "podman-*-setup.exe" -or $_.name -like "podman-*.msi" } | Select-Object -First 1
                 if (-not $asset) { throw "Could not find Podman Windows installer asset in latest GitHub release." }
                 $dl = Join-Path $env:TEMP $asset.name
-                & curl.exe -fL $asset.browser_download_url -o $dl
-                if ($LASTEXITCODE -ne 0) { throw "Failed to download Podman installer." }
+                $null = Invoke-Subtask -Label "Downloading Podman Windows installer" -FilePath "curl.exe" `
+                    -ArgumentList @("-fL", "-#", $asset.browser_download_url, "-o", $dl)
                 if ($dl.EndsWith(".msi")) {
-                    Start-Process msiexec.exe -ArgumentList "/i `"$dl`" /qn /norestart" -Wait
+                    $null = Invoke-Subtask -Label "Installing Podman" -FilePath "msiexec.exe" `
+                        -ArgumentList @("/i", $dl, "/qn", "/norestart")
                 } else {
-                    Start-Process $dl -ArgumentList "/install /quiet /norestart" -Wait
+                    $null = Invoke-Subtask -Label "Installing Podman" -FilePath $dl `
+                        -ArgumentList @("/install", "/quiet", "/norestart")
                 }
             }
             $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
             if (Get-Command "podman" -ErrorAction SilentlyContinue) {
-                Write-Host "==> Initializing and starting Podman machine..." -ForegroundColor Cyan
-                & podman machine init
-                & podman machine start
+                $null = Invoke-Subtask -Label "Initializing Podman Linux VM (one-time download)" -FilePath "podman" -ArgumentList @("machine", "init") -AllowFailure
+                $null = Invoke-Subtask -Label "Starting Podman machine" -FilePath "podman" -ArgumentList @("machine", "start") -AllowFailure
                 $Ctr = Resolve-ContainerEngine
             }
         } elseif ($p.Trim() -eq "2") {
             if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
                 throw "winget not found. Install Docker Desktop from https://docs.docker.com/desktop/install/windows-install/"
             }
-            & winget install -e --id Docker.DockerDesktop --accept-package-agreements --accept-source-agreements
+            $null = Invoke-Subtask -Label "Installing Docker Desktop via winget" -FilePath "winget" `
+                -ArgumentList @("install", "-e", "--id", "Docker.DockerDesktop", "--accept-package-agreements", "--accept-source-agreements")
             throw "Docker Desktop installed. Launch Docker Desktop from Start Menu and re-run."
         }
     }
@@ -136,9 +348,8 @@ if ([string]::IsNullOrWhiteSpace($Ctr)) {
         throw "Podman or Docker is required. If Podman was just installed, reopen PowerShell (or reboot if WSL2 was enabled) and re-run. Manual guide: $ManualGuideUrl"
     }
 }
-Write-Host "==> Using container runtime: $Ctr" -ForegroundColor Cyan
+Write-Host "  [OK] Container runtime ready ($Ctr)" -ForegroundColor Green
 
-$DataRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Civ3Renderer" } else { Join-Path ([IO.Path]::GetTempPath()) "Civ3Renderer" }
 $RpcDir   = Join-Path $DataRoot ("rpc-" + $PID)
 $TotalCpus = [Math]::Max(1, [Environment]::ProcessorCount)
 $EffectiveJobs = if ($Jobs -gt 0) { [Math]::Min($TotalCpus, $Jobs) } else { 0 }
@@ -150,18 +361,19 @@ try {
     if (-not $DryRun) {
         New-Item -ItemType Directory -Path $RpcDir -Force | Out-Null
         $null = & $Ctr volume inspect $WorkVolume 2>$null
-        if ($LASTEXITCODE -ne 0) { $null = & $Ctr volume create $WorkVolume }
+        if ($LASTEXITCODE -ne 0) { $null = & $Ctr volume create $WorkVolume 2>$null }
         $null = & $Ctr volume inspect $NixVolume 2>$null
-        if ($LASTEXITCODE -ne 0) { $null = & $Ctr volume create $NixVolume }
+        if ($LASTEXITCODE -ne 0) { $null = & $Ctr volume create $NixVolume 2>$null }
         & $Ctr image inspect $Image 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) { & $Ctr pull $Image }
+        if ($LASTEXITCODE -ne 0) {
+            $null = Invoke-Subtask -Label "Downloading nixos/nix build image" -FilePath $Ctr -ArgumentList @("pull", $Image)
+        }
         # Recreate thin container wrapper on persistent volumes so /host-rpc is mounted cleanly.
         $null = & $Ctr rm -f $ContainerName 2>$null
-        & $Ctr run -d --name $ContainerName -v "${WorkVolume}:/work" -v "${NixVolume}:/nix" -v "${RpcDir}:/host-rpc" $Image sleep infinity | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "$Ctr run failed." }
+        $null = Invoke-Subtask -Label "Starting Nix build container" -FilePath $Ctr `
+            -ArgumentList @("run", "-d", "--name", $ContainerName, "-v", "${WorkVolume}:/work", "-v", "${NixVolume}:/nix", "-v", "${RpcDir}:/host-rpc", $Image, "sleep", "infinity")
 
         if ((-not $Yes) -and (-not [Console]::IsInputRedirected) -and $EffectiveJobs -le 0) {
-            Write-Host "(Prefetching Civ3Renderer Nix evaluation in the background...)" -ForegroundColor DarkGray
             $PrefetchJob = Start-Job -ScriptBlock {
                 param($c, $cn, $ref, $br)
                 $sh = "set -eu`nmkdir -p /etc/nix /work/home`ngrep -q experimental-features /etc/nix/nix.conf 2>/dev/null || printf 'experimental-features = nix-command flakes\nsandbox = false\n' >> /etc/nix/nix.conf`nprog=`$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true)`n[ -n `"`$prog`" ] && printf '%s\n' `"`$prog`" > /work/.prefetched-build-prog || true`n"
@@ -174,12 +386,30 @@ try {
     if ($EffectiveJobs -le 0) {
         if ($Yes -or [Console]::IsInputRedirected) { $EffectiveJobs = $TotalCpus }
         else {
+            Write-Host ""
             $def = if ($TotalCpus -gt 2) { $TotalCpus - 2 } else { $TotalCpus }
             $j = Read-Host "How many CPU cores/jobs should compilation use? [1-$TotalCpus] (default: $def)"
             $EffectiveJobs = if ([string]::IsNullOrWhiteSpace($j)) { $def } else { [int]$j.Trim() }
         }
     }
-    if ($null -ne $PrefetchJob) { Wait-Job $PrefetchJob | Out-Null; Remove-Job $PrefetchJob -Force -ErrorAction SilentlyContinue; $PrefetchJob = $null }
+    if ($null -ne $PrefetchJob) {
+        if ($PrefetchJob.State -eq "Running" -and $UseProgress) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $tick = 0
+            while ($PrefetchJob.State -eq "Running") {
+                $bar = Format-ProgressBar -Percent $null -Tick $tick
+                $el = Format-Duration $sw.Elapsed
+                Write-Host -NoNewline ("`r  $bar  Finishing background Nix metadata prefetch  $el")
+                $tick++
+                Start-Sleep -Milliseconds 150
+            }
+            $el = Format-Duration $sw.Elapsed
+            Write-Host ("`r  [OK] Finishing background Nix metadata prefetch ($el)                      ") -ForegroundColor Green
+        }
+        Wait-Job $PrefetchJob | Out-Null
+        Remove-Job $PrefetchJob -Force -ErrorAction SilentlyContinue
+        $PrefetchJob = $null
+    }
 
     if ($DryRun) {
         Write-Host "[dry-run] Would start '$ContainerName' ($Ctr, jobs=$EffectiveJobs, rpc=$RpcDir) and hand off to civ3r-installer-tui."
@@ -240,10 +470,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "civ3r-installer-tui exited with $LASTEXITCODE." }
     } else {
         $bootFile = Join-Path $RpcDir "bootstrap-in-container.sh"
-        & curl.exe -fL $TuiRawUrl -o $bootFile
-        if ($LASTEXITCODE -ne 0) { throw "Failed to download bootstrap-in-container.sh." }
-        & $Ctr cp $bootFile "${ContainerName}:/work/bootstrap-in-container.sh"
-        & $Ctr exec $ContainerName chmod 0755 /work/bootstrap-in-container.sh
+        $null = Invoke-Subtask -Label "Fetching container TUI bootstrapper" -FilePath "curl.exe" `
+            -ArgumentList @("-fsSL", "-#", $TuiRawUrl, "-o", $bootFile)
+        & $Ctr cp $bootFile "${ContainerName}:/work/bootstrap-in-container.sh" 2>$null | Out-Null
+        & $Ctr exec $ContainerName chmod 0755 /work/bootstrap-in-container.sh 2>$null | Out-Null
         $noTuiVal = if ($NoTui) { "1" } else { "0" }
         $execArgs = @("exec") + $ttyArgs + @(
             "-e", "HOME=/work/home", "-e", "CARGO_HOME=/work/cargo", "-e", "RUSTUP_HOME=/work/rustup",
@@ -256,10 +486,8 @@ try {
     }
 
     if (Test-Path -LiteralPath (Join-Path $RpcDir "delete-env")) {
-        Write-Host "==> Deleting build container '$ContainerName' and volumes '$WorkVolume', '$NixVolume'..." -ForegroundColor Yellow
-        $null = & $Ctr rm -f $ContainerName 2>$null
-        $null = & $Ctr volume rm $WorkVolume $NixVolume 2>$null
-        Write-Host "Build container and volumes deleted." -ForegroundColor Green
+        $null = Invoke-Subtask -Label "Removing build container" -FilePath $Ctr -ArgumentList @("rm", "-f", $ContainerName) -AllowFailure
+        $null = Invoke-Subtask -Label "Removing build volumes" -FilePath $Ctr -ArgumentList @("volume", "rm", $WorkVolume, $NixVolume) -AllowFailure
     }
 } finally {
     if ($null -ne $RpcJob) { Stop-Job $RpcJob -ErrorAction SilentlyContinue; Remove-Job $RpcJob -Force -ErrorAction SilentlyContinue }
