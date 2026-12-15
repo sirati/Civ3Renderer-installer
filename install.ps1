@@ -238,8 +238,10 @@ Write-Host "==> Using container runtime: $Ctr" -ForegroundColor Cyan
 # Ensure container exists & start background Nix eval while asking CPU cores
 $PrefetchJob = $null
 if (-not $DryRun) {
-    $null = & $Ctr volume create $WorkVolume 2>$null
-    $null = & $Ctr volume create $NixVolume 2>$null
+    $null = & $Ctr volume inspect $WorkVolume 2>$null
+    if ($LASTEXITCODE -ne 0) { $null = & $Ctr volume create $WorkVolume }
+    $null = & $Ctr volume inspect $NixVolume 2>$null
+    if ($LASTEXITCODE -ne 0) { $null = & $Ctr volume create $NixVolume }
     $running = (& $Ctr container inspect -f "{{.State.Running}}" $ContainerName 2>$null | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) {
         Write-Host "==> Pulling $Image and creating container '$ContainerName'..." -ForegroundColor Cyan

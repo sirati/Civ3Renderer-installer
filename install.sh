@@ -385,8 +385,8 @@ fi
 # while preserving both persistent volumes: WORK_VOLUME and NIX_VOLUME).
 PREFETCH_PID=""
 if [ "$DRY_RUN" = 0 ]; then
-  "$CTR" volume create "$WORK_VOLUME" >/dev/null
-  "$CTR" volume create "$NIX_VOLUME" >/dev/null
+  "$CTR" volume inspect "$WORK_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$WORK_VOLUME" >/dev/null
+  "$CTR" volume inspect "$NIX_VOLUME" >/dev/null 2>&1 || "$CTR" volume create "$NIX_VOLUME" >/dev/null
 
   need_create=0
   if ! "$CTR" container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
