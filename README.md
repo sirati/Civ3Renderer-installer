@@ -1,6 +1,6 @@
 # Civ3Renderer-installer
 
-Host bootstrap scripts for [Civ3Renderer](https://github.com/sirati/Civ3Renderer). These scripts set up a `nixos/nix` build container (Podman preferred, Docker fallback, with distro-aware installation prompts and SSH agent forwarding) and hand off to the shared Rust TUI in [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui).
+Minimal host bootstrap scripts for [Civ3Renderer](https://github.com/sirati/Civ3Renderer). These scripts only set up Podman (preferred) or Docker, start a `nixos/nix` container on persistent volumes with SSH agent forwarding and a `/host-rpc` host command bridge, and hand off everything else (game folder discovery, compilation, installation, shortcuts, remote SSH deploys, updates) to [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui).
 
 ## Quick start
 
@@ -18,12 +18,4 @@ Host bootstrap scripts for [Civ3Renderer](https://github.com/sirati/Civ3Renderer
   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\civ3r-install.ps1"
   ```
 
-Both scripts explain what they will do upfront and link to the [manual Nix setup guide](https://github.com/sirati/Civ3Renderer/blob/master/docs/nix-setup.md) if you prefer running the steps yourself.
-
-## How it works
-
-1. Checks for Podman (preferred) or Docker and offers distro-appropriate installation (`apt`, `dnf`, `pacman`, `zypper`, `apk`, Homebrew, or `winget`) if neither is present.
-2. Starts or reuses the persistent `nixos/nix` container (`civ3r-nix-builder`) with persistent volumes (`civ3r-nix-work`, `civ3r-nix-store`) and forwards your host SSH agent socket when available.
-3. If `/work/bin/civ3r-installer-tui` already exists inside the container (even if outdated), launches it immediately so it can offer to repeat your last installation and compile a newer TUI version seamlessly.
-4. Otherwise runs `bootstrap-in-container.sh` inside the container to show progress while compiling `Civ3Renderer-installer-tui`, then hands off to it.
-5. Supports local installs (Windows bundle + optional Desktop/Start Menu shortcuts, Linux `.deb` or bundle, native macOS) and remote SSH installs (Windows, Linux, macOS) directly from inside the container.
+Both scripts explain what they will do upfront, include an explicit comment at the `/host-rpc` bridge linking to the [Rust TUI source](https://github.com/sirati/Civ3Renderer-installer-tui/blob/main/src/main.rs), and link to the [manual Nix setup guide](https://github.com/sirati/Civ3Renderer/blob/master/docs/nix-setup.md) if you prefer running the steps yourself.
